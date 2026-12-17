@@ -13,13 +13,14 @@ const browserPath = process.env.TEXTBOOK_BROWSER_PATH || [
 ].find(candidate => fs.existsSync(candidate));
 const sourceFile = path.join(process.cwd(), 'Тест', 'Казакша электр аппараттары КІТАП 27.10.docx');
 const noContentsWordFile = path.join(process.cwd(), 'Тест', 'Лекция 1.docx');
+const legacyDocFile = path.join(process.cwd(), 'Тест', '1-2 лекция.doc');
 const pdfFile = path.join(process.cwd(), 'Тест', 'УМКД Android -де мобильді қосымшаларды әзірлеу 03.09.2026.pdf');
 const contentsFixture = path.join(process.cwd(), 'fixtures', 'pagination-contents.html');
 const semanticsFixture = path.join(process.cwd(), 'fixtures', 'pagination-semantics.html');
 
 function startServer() {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['server.js'], {
+    const child = spawn(process.env.TEXTBOOK_SERVER_NODE || process.execPath, ['server.js'], {
       cwd: process.cwd(),
       env: { ...process.env, PORT: '0', TEXTBOOK_NO_BROWSER: '1' },
       stdio: ['ignore', 'pipe', 'pipe']
@@ -63,6 +64,15 @@ async function importPdfAndWait(page, filePath) {
   await page.locator('#reader').waitFor({ state: 'visible' });
   await page.locator('#book[data-current-page]').waitFor({ state: 'attached', timeout: 210_000 });
   await page.waitForFunction(() => Boolean(document.querySelector('.book-content canvas')), null, { timeout: 210_000 });
+  await page.waitForTimeout(300);
+}
+
+async function importLegacyWordAndWait(page, filePath) {
+  await page.locator('#fileInput').setInputFiles(filePath);
+  await page.locator('#loading').waitFor({ state: 'hidden', timeout: 210_000 });
+  await page.locator('#reader').waitFor({ state: 'visible' });
+  await page.locator('.book-page').first().waitFor({ state: 'attached' });
+  await page.waitForFunction(name => document.title.includes(name), path.basename(filePath), { timeout: 210_000 });
   await page.waitForTimeout(300);
 }
 
@@ -135,7 +145,7 @@ function assertPrintedContentsTopics(report, label) {
 
 async function main() {
   if (!browserPath || !fs.existsSync(browserPath)) throw new Error('Не найден Chromium-браузер. Укажите TEXTBOOK_BROWSER_PATH или установите Edge, Chrome либо Brave.');
-  for (const file of [sourceFile, noContentsWordFile, pdfFile, contentsFixture, semanticsFixture]) {
+  for (const file of [sourceFile, noContentsWordFile, legacyDocFile, pdfFile, contentsFixture, semanticsFixture]) {
     if (!fs.existsSync(file)) throw new Error(`Нет файла для browser-теста: ${file}`);
   }
   const server = await startServer();
@@ -190,6 +200,13 @@ async function main() {
     await page.locator('#importNotice').waitFor({ state: 'visible' });
     assert.match(await page.locator('#importNotice').textContent(), /Не найдено напечатанное содержание/, 'Для Word без содержания не показано пояснение.');
     await page.locator('#importNotice').waitFor({ state: 'hidden', timeout: 6_500 });
+
+    await importLegacyWordAndWait(page, legacyDocFile);
+    const legacyDocState = await page.evaluate(() => ({
+      leaves: document.querySelectorAll('.book-page').length,
+      current: Number(document.querySelector('#book')?.dataset.currentPage || 0)
+    }));
+    assert.ok(legacyDocState.leaves > 0 && legacyDocState.current === 1, 'Старый DOC не открылся как новая книга.');
 
     await page.setViewportSize({ width: 390, height: 844 });
     await page.waitForTimeout(1_100);

@@ -10,24 +10,26 @@ const { execFile } = require('child_process');
 const { promisify, TextDecoder } = require('util');
 const ROOT = __dirname;
 const WIN7_RUNTIME = process.env.TEXTBOOK_WIN7_RUNTIME === '1';
+const HOSTED = process.env.TEXTBOOK_HOSTED === '1';
 const NODE_MODULES_ROOT = WIN7_RUNTIME ? path.join(ROOT, 'win7-runtime', 'node_modules') : path.join(ROOT, 'node_modules');
 const mammoth = require(path.join(NODE_MODULES_ROOT, 'mammoth'));
 const JSZip = require(path.join(NODE_MODULES_ROOT, 'jszip'));
 const { DOMParser } = require(path.join(NODE_MODULES_ROOT, '@xmldom', 'xmldom'));
 const MarkdownIt = require(path.join(NODE_MODULES_ROOT, 'markdown-it'));
+const WordExtractor = require(path.join(NODE_MODULES_ROOT, 'word-extractor'));
 
 const execFileAsync = promisify(execFile);
 const pipelineAsync = promisify(pipeline);
 const fsp = fs.promises;
 const PORT = process.env.PORT ? Number(process.env.PORT) : 4173;
-const MAX_FILE_SIZE = 250 * 1024 * 1024;
-const MAX_TOTAL_STORED_BYTES = 750 * 1024 * 1024;
-const MAX_ACTIVE_UPLOADS = 10;
-const MAX_CONCURRENT_IMPORTS = 2;
+const MAX_FILE_SIZE = (HOSTED ? 25 : 250) * 1024 * 1024;
+const MAX_TOTAL_STORED_BYTES = (HOSTED ? 100 : 750) * 1024 * 1024;
+const MAX_ACTIVE_UPLOADS = HOSTED ? 4 : 10;
+const MAX_CONCURRENT_IMPORTS = HOSTED ? 1 : 2;
 const UPLOAD_TTL_MS = 30 * 60 * 1000;
 const UPLOAD_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
 const MAX_ARCHIVE_ENTRIES = 2_000;
-const MAX_ARCHIVE_UNCOMPRESSED_BYTES = 500 * 1024 * 1024;
+const MAX_ARCHIVE_UNCOMPRESSED_BYTES = (HOSTED ? 100 : 500) * 1024 * 1024;
 const FORMAT_SUPPORT = require('./src/format-support.json').formats;
 const FORMAT_BY_EXTENSION = new Map(FORMAT_SUPPORT.flatMap(format => format.extensions.map(extension => [extension, format])));
 const SUPPORTED_EXTENSIONS = new Set(FORMAT_BY_EXTENSION.keys());
@@ -102,12 +104,12 @@ async function streamFile(request, response, filePath, allowRange = false) {
 
 async function saveUpload(request, target) {
   const declaredLength = Number(request.headers['content-length'] || 0);
-  if (declaredLength > MAX_FILE_SIZE) throw new Error('Файл больше 250 МБ.');
+  if (declaredLength > MAX_FILE_SIZE) throw new Error(`Файл больше ${MAX_FILE_SIZE / 1024 / 1024} МБ.`);
   let received = 0;
   const limiter = new Transform({
     transform(chunk, _encoding, callback) {
       received += chunk.length;
-      if (received > MAX_FILE_SIZE) callback(new Error('Файл больше 250 МБ.'));
+      if (received > MAX_FILE_SIZE) callback(new Error(`Файл больше ${MAX_FILE_SIZE / 1024 / 1024} МБ.`));
       else callback(null, chunk);
     }
   });
@@ -118,6 +120,11 @@ async function saveUpload(request, target) {
 
 function isTrustedApiRequest(request) {
   const origin = request.headers.origin;
+  if (HOSTED) {
+    const host = process.env.RENDER_EXTERNAL_HOSTNAME;
+    const expected = host ? `https://${host}` : process.env.TEXTBOOK_PUBLIC_ORIGIN;
+    return Boolean(expected && origin === expected && request.headers['x-textbook-token'] === SESSION_TOKEN);
+  }
   const address = server && typeof server.address === 'function' ? server.address() : null;
   const activePort = address && address.port ? address.port : PORT;
   const expectedOrigin = `http://127.0.0.1:${activePort}`;
@@ -199,9 +206,18 @@ async function handleImport(request, response, url) {
     uploads.set(id, record);
     const context = { workDir, assetUrl, name, extension, formatInfo: FORMAT_BY_EXTENSION.get(extension) };
     if (extension === '.pdf') return sendJson(response, 200, { id, name, extension, size, pdfUrl: `/api/file/${id}`, document: createPdfDocumentModel(name) });
+    if (HOSTED && WORD_LAYOUT_EXTENSIONS.has(extension)) {
+      try {
+        record.renderedPdfPath = await convertWithLibreOffice(inputPath, workDir);
+        return sendJson(response, 200, { id, name, extension, size, notices: [], document: createPdfDocumentModel(name), pdfUrl: `/api/rendered/${id}`, renderMode: 'original-layout' });
+      } catch (error) {
+        console.error('Не удалось преобразовать документ в PDF:', error.message);
+        if (!['.doc', '.docx', '.docm', '.dotx'].includes(extension)) throw new Error('Не удалось преобразовать документ. Сохраните его как PDF и повторите попытку.');
+      }
+    }
     const exactWordLayout = WORD_LAYOUT_EXTENSIONS.has(extension) && await isMicrosoftWordAvailable();
     let parsed = await parseDocument(inputPath, extension, context, { preferOriginalLayout: exactWordLayout });
-    if (exactWordLayout) {
+    if (exactWordLayout && parsed.format !== 'doc-text') {
       try {
         record.renderedPdfPath = await convertWordToPdf(inputPath, workDir);
         return sendJson(response, 200, {
@@ -211,7 +227,6 @@ async function handleImport(request, response, url) {
         });
       } catch (_) {
         // The HTML renderer remains a usable fallback if a specific Word document cannot be exported to PDF.
-        parsed = await parseDocument(inputPath, extension, context);
         parsed.notices.push('Не удалось сохранить точную разметку Word; открыт адаптированный текстовый вид.');
         parsed.document.notices.push('Не удалось сохранить точную разметку Word; открыт адаптированный текстовый вид.');
       }
@@ -228,7 +243,20 @@ async function handleImport(request, response, url) {
 
 async function parseDocument(filePath, extension, context, options = {}) {
   if (['.docx', '.docm', '.dotx'].includes(extension)) return parseDocx(filePath, context, options);
-  if (['.doc', '.dot', '.dotm', '.docb', '.rtf'].includes(extension)) {
+  if (extension === '.doc') {
+    if (await isMicrosoftWordAvailable()) {
+      try { return await parseDocx(await convertLegacyWordToDocx(filePath, context.workDir), context, options); }
+      catch (error) { console.warn('Word не смог преобразовать DOC, пробуем извлечь текст:', error.message); }
+    }
+    try {
+      const text = (await new WordExtractor().extract(filePath)).getBody().replace(/\r/g, '\n');
+      if (!text.trim()) throw new Error('В документе не найден текст.');
+      return parsedDocument(textToHtml(text), 'doc-text', ['DOC открыт без Word: изображения, формулы и исходная разметка могут не сохраниться.'], context);
+    } catch (error) {
+      throw new Error('Не удалось прочитать DOC ни через Word, ни в текстовом режиме. Откройте файл в Word и сохраните как DOCX или PDF.');
+    }
+  }
+  if (['.dot', '.dotm', '.docb', '.rtf'].includes(extension)) {
     await assertMicrosoftWordAvailable();
     return parseDocx(await convertLegacyWordToDocx(filePath, context.workDir), context, options);
   }
@@ -374,31 +402,51 @@ async function convertWordToPdf(inputPath, workDir) {
   return outputPath;
 }
 
+async function convertWithLibreOffice(inputPath, workDir) {
+  const { pathToFileURL } = require('url');
+  const profile = pathToFileURL(path.join(workDir, 'profile')).href;
+  await execFileAsync('soffice', [`-env:UserInstallation=${profile}`, '--headless', '--convert-to', 'pdf:writer_pdf_Export', '--outdir', workDir, inputPath], { timeout: 120000, maxBuffer: 1024 * 1024 });
+  const output = path.join(workDir, `${path.basename(inputPath, path.extname(inputPath))}.pdf`);
+  const stat = await fsp.stat(output);
+  if (!stat.size) throw new Error('PDF не создан');
+  return output;
+}
+
 async function runWordConversion(inputPath, outputPath, format) {
   const quote = value => value.replace(/'/g, "''");
   const saveCommand = format === 17
-    ? `$doc.ExportAsFixedFormat('${quote(outputPath)}',17,$false,0,0,1,1,0,$true,$true,1,$true,$false,$false)`
-    : `$doc.SaveAs2('${quote(outputPath)}',${format})`;
+    // Word 2007 can expose ExportAsFixedFormat only after its PDF/XPS component
+    // is installed. SaveAs is the compatible fallback for older Word releases.
+    ? `try { $doc.ExportAsFixedFormat('${quote(outputPath)}',17,$false,0,0,1,1,0,$true,$true,1,$true,$false,$false) } catch { try { $doc.SaveAs2('${quote(outputPath)}',17) } catch { $doc.SaveAs('${quote(outputPath)}',17) } }`
+    // SaveAs2 appeared in Word 2010. Word 2007 uses the older SaveAs method.
+    : `try { $doc.SaveAs2('${quote(outputPath)}',${format}) } catch { $doc.SaveAs('${quote(outputPath)}',${format}) }`;
   const script = `$ErrorActionPreference='Stop'; $word=$null; $doc=$null; try { $word=New-Object -ComObject Word.Application; $word.Visible=$false; $word.DisplayAlerts=0; $word.AutomationSecurity=3; $doc=$word.Documents.Open('${quote(inputPath)}',$false,$true,$false); ${saveCommand}; } finally { if($doc){$doc.Close(0)}; if($word){$word.Quit()} }`;
   try {
     // Large teaching manuals can take longer than the normal document conversion.
     // Keep a finite limit so the UI can report a real error rather than loading forever.
-    await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], { windowsHide: true, timeout: format === 17 ? 180000 : 90000 });
+    await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], { windowsHide: true, timeout: WIN7_RUNTIME ? 45000 : (format === 17 ? 180000 : 90000) });
   } catch (_) {
-    throw new Error('Не удалось преобразовать этот Word-файл. Установите Microsoft Word или сохраните его как DOCX.');
+    throw new Error('Не удалось преобразовать файл через Microsoft Word. Проверьте, открывается ли он в Word, и попробуйте сохранить его как DOCX или PDF.');
   }
 }
 
 async function isMicrosoftWordAvailable() {
   if (wordAvailable !== undefined) return wordAvailable;
   if (process.env.TEXTBOOK_DISABLE_WORD === '1' || process.platform !== 'win32') return (wordAvailable = false);
-  const roots = [process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(Boolean);
-  const relativePaths = [
-    ['Microsoft Office', 'root', 'Office16', 'WINWORD.EXE'],
-    ['Microsoft Office', 'Office16', 'WINWORD.EXE'],
-    ['Microsoft Office', 'Office15', 'WINWORD.EXE'],
-    ['Microsoft Office', 'Office14', 'WINWORD.EXE']
-  ];
+  const systemDrive = process.env.SystemDrive || 'C:';
+  const roots = [...new Set([
+    process.env.ProgramFiles,
+    process.env['ProgramFiles(x86)'],
+    process.env.ProgramW6432,
+    path.join(systemDrive, 'Program Files'),
+    path.join(systemDrive, 'Program Files (x86)')
+  ].filter(Boolean))];
+  const relativePaths = [];
+  // Office12 is Word 2007. The root layout is used by click-to-run editions.
+  for (const officeVersion of ['Office16', 'Office15', 'Office14', 'Office12', 'Office11']) {
+    relativePaths.push(['Microsoft Office', 'root', officeVersion, 'WINWORD.EXE']);
+    relativePaths.push(['Microsoft Office', officeVersion, 'WINWORD.EXE']);
+  }
   for (const root of roots) {
     for (const relativePath of relativePaths) {
       try {
@@ -407,7 +455,16 @@ async function isMicrosoftWordAvailable() {
       } catch (_) { /* continue searching */ }
     }
   }
-  return (wordAvailable = false);
+  // A custom Office installation may have no standard Program Files path. COM is
+  // the same local automation interface used for conversion, so it is a reliable
+  // final availability check without opening a user document.
+  const script = "$ErrorActionPreference='Stop'; $word=$null; try { $word=New-Object -ComObject Word.Application; $word.Visible=$false; $word.DisplayAlerts=0; if(-not ([string]$word.Version).Trim()){ throw 'Word version was not reported.' } } finally { if($word){$word.Quit()} }";
+  try {
+    await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], { windowsHide: true, timeout: 15_000 });
+    return (wordAvailable = true);
+  } catch (_) {
+    return (wordAvailable = false);
+  }
 }
 
 async function assertMicrosoftWordAvailable() {
@@ -523,7 +580,7 @@ const server = http.createServer(async (request, response) => {
   try {
     const url = new URL(request.url, `http://${request.headers.host || '127.0.0.1'}`);
     if (request.method === 'GET' && url.pathname === '/api/session') return sendJson(response, 200, { token: SESSION_TOKEN });
-    if (request.method === 'GET' && url.pathname === '/api/capabilities') return sendJson(response, 200, { formats: FORMAT_SUPPORT, wordConversionAvailable: await isMicrosoftWordAvailable() });
+    if (request.method === 'GET' && url.pathname === '/api/capabilities') return sendJson(response, 200, { formats: FORMAT_SUPPORT, wordConversionAvailable: HOSTED || await isMicrosoftWordAvailable() });
     if (request.method === 'POST' && url.pathname === '/api/import') return handleImport(request, response, url);
     if (request.method === 'DELETE' && /^\/api\/import\/[^/]+$/.test(url.pathname)) {
       if (!isTrustedApiRequest(request)) return sendError(response, 403, 'Запрос отклонён: откройте файл через сайт учебника.');
@@ -562,7 +619,7 @@ async function cleanup() { await Promise.all([...uploads.keys()].map(cleanupUplo
 const sweepTimer = setInterval(() => { sweepExpiredUploads().catch(error => console.error('Не удалось очистить временные файлы:', error)); }, UPLOAD_SWEEP_INTERVAL_MS);
 sweepTimer.unref();
 
-server.listen(PORT, '127.0.0.1', () => {
+server.listen(PORT, HOSTED ? '0.0.0.0' : '127.0.0.1', () => {
   const address = `http://127.0.0.1:${server.address().port}`;
   console.log(`Электронный учебник запущен: ${address}`);
   if (process.platform === 'win32' && process.env.TEXTBOOK_NO_BROWSER !== '1') execFile('cmd.exe', ['/c', 'start', '', address], { windowsHide: true }, () => {});

@@ -15,7 +15,8 @@
     "mammoth": "^1.11.0",
     "markdown-it": "15.0.3",
     "page-flip": "^2.0.7",
-    "pdfjs-dist": "6.5.438"
+    "pdfjs-dist": "6.5.438",
+    "word-extractor": "1.0.4"
   },
   "devDependencies": {
     "playwright-core": "1.65.1"

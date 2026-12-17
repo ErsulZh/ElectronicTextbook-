@@ -1,12 +1,14 @@
 'use strict';
 
 const assert = require('assert/strict');
+const fs = require('fs');
+const path = require('path');
 const { spawn } = require('child_process');
 const JSZip = require('jszip');
 
 function startServer(extraEnvironment = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['server.js'], {
+    const child = spawn(process.env.TEXTBOOK_SERVER_NODE || process.execPath, ['server.js'], {
       cwd: process.cwd(),
       env: { ...process.env, PORT: '0', TEXTBOOK_NO_BROWSER: '1', ...extraEnvironment },
       stdio: ['ignore', 'pipe', 'pipe']
@@ -142,7 +144,17 @@ async function runModelTests() {
     assert.equal(capabilities.wordConversionAvailable, false);
     const legacyWord = await upload(baseUrl, token, 'legacy.doc', Buffer.from([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0, 0, 0, 0, 0, 0, 0, 0]));
     assert.equal(legacyWord.response.status, 422);
-    assert.match(legacyWord.data.error, /Microsoft Word/);
+    assert.match(legacyWord.data.error, /не удалось прочитать doc/i);
+    const sample = path.join(process.cwd(), 'Тест', '1-2 лекция.doc');
+    if (fs.existsSync(sample)) {
+      const fallback = await upload(baseUrl, token, 'sample.doc', fs.readFileSync(sample));
+      try {
+        assert.equal(fallback.response.status, 200, JSON.stringify(fallback.data));
+        assert.equal(fallback.data.document.format, 'doc-text');
+        assert.ok(fallback.data.document.blocks.some(block => block.text.length > 30), 'DOC без Word не содержит читаемого текста.');
+        assert.match(fallback.data.notices.join(' '), /без Word/);
+      } finally { await release(baseUrl, token, fallback.data.id); }
+    }
   });
 }
 

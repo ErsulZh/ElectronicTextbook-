@@ -10,7 +10,10 @@ if errorlevel 1 (
 )
 set "PATH=%TEXTBOOK_NODE_DIR%;%PATH%"
 
-if not exist "node_modules\mammoth\package.json" (
+set "TEXTBOOK_NEEDS_INSTALL="
+if not exist "node_modules\mammoth\package.json" set "TEXTBOOK_NEEDS_INSTALL=1"
+if not exist "node_modules\word-extractor\package.json" set "TEXTBOOK_NEEDS_INSTALL=1"
+if defined TEXTBOOK_NEEDS_INSTALL (
   echo Site dependencies are not installed. Starting the installer...
   call "%~dp0install-site.bat" --from-start
   if errorlevel 1 (

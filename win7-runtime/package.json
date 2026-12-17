@@ -9,6 +9,7 @@
     "mammoth": "1.11.0",
     "markdown-it": "13.0.2",
     "page-flip": "2.0.7",
-    "pdfjs-dist": "4.2.67"
+    "pdfjs-dist": "4.2.67",
+    "word-extractor": "1.0.4"
   }
 }
