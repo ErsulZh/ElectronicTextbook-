@@ -12,11 +12,9 @@ const ROOT = __dirname;
 const WIN7_RUNTIME = process.env.TEXTBOOK_WIN7_RUNTIME === '1';
 const HOSTED = process.env.TEXTBOOK_HOSTED === '1';
 const NODE_MODULES_ROOT = WIN7_RUNTIME ? path.join(ROOT, 'win7-runtime', 'node_modules') : path.join(ROOT, 'node_modules');
-const mammoth = require(path.join(NODE_MODULES_ROOT, 'mammoth'));
-const JSZip = require(path.join(NODE_MODULES_ROOT, 'jszip'));
-const { DOMParser } = require(path.join(NODE_MODULES_ROOT, '@xmldom', 'xmldom'));
-const MarkdownIt = require(path.join(NODE_MODULES_ROOT, 'markdown-it'));
-const WordExtractor = require(path.join(NODE_MODULES_ROOT, 'word-extractor'));
+// Load format readers only when needed. Hosted Word-to-PDF conversion does not
+// need them, leaving more memory for LibreOffice on small instances.
+const loadModule = name => require(path.join(NODE_MODULES_ROOT, name));
 
 const execFileAsync = promisify(execFile);
 const pipelineAsync = promisify(pipeline);
@@ -38,7 +36,6 @@ const uploads = new Map();
 const SESSION_TOKEN = toBase64Url(crypto.randomBytes(32));
 let activeImports = 0;
 let wordAvailable;
-const markdown = new MarkdownIt({ html: false, linkify: false, typographer: true, breaks: false });
 
 const docxStyleMap = [
   "p[style-name='Heading 1'] => h1:fresh", "p[style-name='Заголовок 1'] => h1:fresh", "p[style-name='Тақырып 1'] => h1:fresh",
@@ -249,6 +246,7 @@ async function parseDocument(filePath, extension, context, options = {}) {
       catch (error) { console.warn('Word не смог преобразовать DOC, пробуем извлечь текст:', error.message); }
     }
     try {
+      const WordExtractor = loadModule('word-extractor');
       const text = (await new WordExtractor().extract(filePath)).getBody().replace(/\r/g, '\n');
       if (!text.trim()) throw new Error('В документе не найден текст.');
       return parsedDocument(textToHtml(text), 'doc-text', ['DOC открыт без Word: изображения, формулы и исходная разметка могут не сохраниться.'], context);
@@ -267,6 +265,8 @@ async function parseDocument(filePath, extension, context, options = {}) {
   }
   if (extension === '.md') {
     const decoded = await readTextFile(filePath);
+    const MarkdownIt = loadModule('markdown-it');
+    const markdown = new MarkdownIt({ html: false, linkify: false, typographer: true, breaks: false });
     return parsedDocument(markdown.render(decoded.text), 'markdown', decoded.notice ? [decoded.notice] : [], context);
   }
   if (extension === '.html' || extension === '.htm') return parsedDocument(await readHtmlFile(filePath), 'html', ['HTML открыт в безопасном режиме: скрипты, стили и внешние ресурсы отключены.'], context);
@@ -351,6 +351,7 @@ function cleanMarkupText(html) {
 }
 
 async function parseDocx(filePath, context, { preferOriginalLayout = false } = {}) {
+  const mammoth = loadModule('mammoth');
   const assetDir = path.join(context.workDir, 'assets');
   await fsp.mkdir(assetDir, { recursive: true });
   let imageNumber = 0;
@@ -517,6 +518,8 @@ function textToHtml(text) {
 }
 
 async function parseOdt(filePath) {
+  const JSZip = loadModule('jszip');
+  const { DOMParser } = loadModule('@xmldom/xmldom');
   const zip = await JSZip.loadAsync(await fsp.readFile(filePath));
   validateArchive(zip, 'ODT');
   const contentFile = zip.file('content.xml');
@@ -531,6 +534,7 @@ async function parseOdt(filePath) {
 }
 
 async function parseEpub(filePath) {
+  const JSZip = loadModule('jszip');
   const zip = await JSZip.loadAsync(await fsp.readFile(filePath));
   validateArchive(zip, 'EPUB');
   const containerFile = zip.file('META-INF/container.xml');

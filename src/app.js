@@ -170,7 +170,10 @@ async function importFile(selectedFile) {
       headers: { 'Content-Type': 'application/octet-stream', 'X-Textbook-Token': token },
       body: selectedFile
     });
-    const imported = await response.json();
+    let imported;
+    try { imported = await response.json(); } catch (_) {
+      throw new Error('Сервер не смог завершить обработку. Возможно, книге не хватило памяти сервера. Попробуйте PDF или файл меньшего размера.');
+    }
     if (!response.ok) throw new Error(imported.error || 'Сервер не смог прочитать файл.');
     importedId = imported.id;
     const loading = imported.pdfUrl ? loadPdf(imported) : loadDocument(imported);

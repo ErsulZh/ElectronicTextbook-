@@ -5,6 +5,6 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 COPY server.js ./
 COPY src ./src
-ENV NODE_ENV=production TEXTBOOK_HOSTED=1
+ENV NODE_ENV=production TEXTBOOK_HOSTED=1 NODE_OPTIONS=--max-old-space-size=96
 USER node
 CMD ["node", "server.js"]
