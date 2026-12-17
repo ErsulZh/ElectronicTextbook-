@@ -34,6 +34,10 @@ const SUPPORTED_EXTENSIONS = new Set(FORMAT_BY_EXTENSION.keys());
 const WORD_LAYOUT_EXTENSIONS = new Set(['.docx', '.docm', '.dotx', '.doc', '.dot', '.dotm', '.docb', '.rtf']);
 const HOSTED_LAYOUT_EXTENSIONS = new Set([...WORD_LAYOUT_EXTENSIONS, '.odt']);
 const uploads = new Map();
+const renderedCache = new Map();
+const CACHE_TTL_MS = 10 * 60 * 1000;
+const CACHE_MAX_BYTES = 50 * 1024 * 1024;
+let cacheDir;
 const SESSION_TOKEN = toBase64Url(crypto.randomBytes(32));
 let activeImports = 0;
 let wordAvailable;
@@ -157,6 +161,51 @@ async function sweepExpiredUploads() {
     .filter(record => Date.now() - record.lastAccessAt > UPLOAD_TTL_MS)
     .map(record => cleanupUpload(record.id));
   await Promise.all(expired);
+  await sweepRenderedCache();
+}
+
+async function sweepRenderedCache() {
+  for (const [key, entry] of renderedCache) {
+    if (Date.now() - entry.createdAt >= CACHE_TTL_MS) {
+      renderedCache.delete(key);
+      await fsp.unlink(entry.path).catch(() => {});
+    }
+  }
+}
+
+async function fileDigest(filePath) {
+  const hash = crypto.createHash('sha256');
+  for await (const chunk of fs.createReadStream(filePath)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+async function cachedConversion(inputPath, workDir, extension) {
+  await sweepRenderedCache();
+  const key = `${extension}:${await fileDigest(inputPath)}`;
+  const cached = renderedCache.get(key);
+  const target = path.join(workDir, 'cached.pdf');
+  if (cached) {
+    try {
+      await fsp.copyFile(cached.path, target);
+      return target;
+    } catch (_) { renderedCache.delete(key); }
+  }
+  const output = await convertWithLibreOffice(inputPath, workDir);
+  try {
+    const size = (await fsp.stat(output)).size;
+    if (size <= CACHE_MAX_BYTES) {
+      while (renderedCache.size && [...renderedCache.values()].reduce((sum, entry) => sum + entry.size, 0) + size > CACHE_MAX_BYTES) {
+        const [oldestKey, oldest] = renderedCache.entries().next().value;
+        renderedCache.delete(oldestKey);
+        await fsp.unlink(oldest.path).catch(() => {});
+      }
+      if (!cacheDir) cacheDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'textbook-render-cache-'));
+      const cachePath = path.join(cacheDir, crypto.randomBytes(16).toString('hex'));
+      await fsp.copyFile(output, cachePath);
+      renderedCache.set(key, { path: cachePath, size, createdAt: Date.now() });
+    }
+  } catch (error) { console.warn('Не удалось сохранить временный результат:', error.message); }
+  return output;
 }
 
 async function verifyFileSignature(filePath, extension) {
@@ -206,7 +255,7 @@ async function handleImport(request, response, url) {
     if (extension === '.pdf') return sendJson(response, 200, { id, name, extension, size, pdfUrl: `/api/file/${id}`, document: createPdfDocumentModel(name) });
     if (HOSTED && HOSTED_LAYOUT_EXTENSIONS.has(extension)) {
       try {
-        record.renderedPdfPath = await convertWithLibreOffice(inputPath, workDir);
+        record.renderedPdfPath = await cachedConversion(inputPath, workDir, extension);
         return sendJson(response, 200, { id, name, extension, size, notices: [], document: createPdfDocumentModel(name), pdfUrl: `/api/rendered/${id}`, renderMode: 'original-layout' });
       } catch (error) {
         console.error('Не удалось преобразовать документ в PDF:', error.message);
@@ -409,13 +458,6 @@ async function convertWithLibreOffice(inputPath, workDir) {
   const { pathToFileURL } = require('url');
   const profilePath = path.join(workDir, 'profile');
   const legacyDoc = path.extname(inputPath).toLowerCase() === '.doc';
-  if (legacyDoc) {
-    // Keep the original embedded formula previews rather than expanding hundreds
-    // of editable MathType objects in memory. This profile is private to the job.
-    const userPath = path.join(profilePath, 'user');
-    await fsp.mkdir(userPath, { recursive: true });
-    await fsp.writeFile(path.join(userPath, 'registrymodifications.xcu'), `<?xml version="1.0" encoding="UTF-8"?><oor:items xmlns:oor="http://openoffice.org/2001/registry"><item oor:path="/org.openoffice.Office.Common/Filter/Microsoft/Import"><prop oor:name="MathTypeToMath" oor:op="fuse"><value>false</value></prop></item></oor:items>`);
-  }
   const profile = pathToFileURL(profilePath).href;
   const options = { timeout: 150000, maxBuffer: 1024 * 1024, env: { ...process.env, MALLOC_ARENA_MAX: '2', SAL_USE_VCLPLUGIN: 'svp' } };
   const args = [`-env:UserInstallation=${profile}`, '--headless', '--convert-to', 'pdf:writer_pdf_Export', '--outdir', workDir, inputPath];
@@ -443,13 +485,32 @@ async function runMemoryGuardedOffice(args, options) {
       if (checking || child.exitCode !== null || stoppedForMemory) return;
       checking = true;
       try {
-        const [usage, stats] = await Promise.all([fsp.readFile('/sys/fs/cgroup/memory.current', 'utf8'), fsp.readFile('/sys/fs/cgroup/memory.stat', 'utf8')]);
-        const inactiveFile = Number(/^inactive_file\s+(\d+)$/m.exec(stats)?.[1] || 0);
-        if (Number(usage) - inactiveFile > 465 * 1024 * 1024 && child.exitCode === null) {
+        let used = 0;
+        try {
+          const [usage, stats] = await Promise.all([fsp.readFile('/sys/fs/cgroup/memory.current', 'utf8'), fsp.readFile('/sys/fs/cgroup/memory.stat', 'utf8')]);
+          const inactiveFile = Number(/^inactive_file\s+(\d+)$/m.exec(stats)?.[1] || 0);
+          used = Number(usage) - inactiveFile;
+        } catch (_) {
+          try {
+            const [usage, stats] = await Promise.all([fsp.readFile('/sys/fs/cgroup/memory/memory.usage_in_bytes', 'utf8'), fsp.readFile('/sys/fs/cgroup/memory/memory.stat', 'utf8')]);
+            used = Number(usage) - Number(/^total_inactive_file\s+(\d+)$/m.exec(stats)?.[1] || 0);
+          } catch (_) { /* cgroups are not available on every Linux host. */ }
+        }
+        // Also check the converter's resident memory when cgroups are hidden.
+        let rss = 0;
+        try {
+          const children = await fsp.readFile(`/proc/${child.pid}/task/${child.pid}/children`, 'utf8');
+          const pids = [child.pid, ...children.trim().split(/\s+/).filter(Boolean)];
+          for (const pid of pids) {
+            const status = await fsp.readFile(`/proc/${pid}/status`, 'utf8').catch(() => '');
+            rss += Number(/^VmRSS:\s+(\d+)/m.exec(status)?.[1] || 0) * 1024;
+          }
+        } catch (_) { /* The converter may have already finished. */ }
+        if ((used > 465 * 1024 * 1024 || rss > 390 * 1024 * 1024) && child.exitCode === null) {
           stoppedForMemory = true;
           try { process.kill(-child.pid, 'SIGKILL'); } catch (_) { child.kill('SIGKILL'); }
         }
-      } catch (_) { /* A non-cgroup-v2 host still has the normal timeout. */ }
+      } catch (_) { /* A non-cgroup host still has the normal timeout. */ }
       finally { checking = false; }
     }, 200);
     timer.unref();
@@ -661,7 +722,11 @@ const server = http.createServer(async (request, response) => {
   }
 });
 
-async function cleanup() { await Promise.all([...uploads.keys()].map(cleanupUpload)); }
+async function cleanup() {
+  await Promise.all([...uploads.keys()].map(cleanupUpload));
+  if (cacheDir) await removeDirectory(cacheDir).catch(() => {});
+  renderedCache.clear();
+}
 
 const sweepTimer = setInterval(() => { sweepExpiredUploads().catch(error => console.error('Не удалось очистить временные файлы:', error)); }, UPLOAD_SWEEP_INTERVAL_MS);
 sweepTimer.unref();
