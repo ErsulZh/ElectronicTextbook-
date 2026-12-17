@@ -460,7 +460,17 @@ async function convertWithLibreOffice(inputPath, workDir) {
   const legacyDoc = path.extname(inputPath).toLowerCase() === '.doc';
   const profile = pathToFileURL(profilePath).href;
   const options = { timeout: 150000, maxBuffer: 1024 * 1024, env: { ...process.env, MALLOC_ARENA_MAX: '2', SAL_USE_VCLPLUGIN: 'svp' } };
-  const args = [`-env:UserInstallation=${profile}`, '--headless', '--convert-to', 'pdf:writer_pdf_Export', '--outdir', workDir, inputPath];
+  let sourcePath = inputPath;
+  if (HOSTED && legacyDoc && process.platform === 'linux') {
+    // Give the old binary importer a separate process so its memory is released
+    // before opening the resulting Office XML document and exporting pages.
+    const intermediate = path.join(workDir, `${path.basename(inputPath, '.doc')}.docx`);
+    const args = [`-env:UserInstallation=${profile}`, '--headless', '--convert-to', 'docx:MS Word 2007 XML', '--outdir', workDir, inputPath];
+    await runMemoryGuardedOffice(args, options);
+    if (!(await fsp.stat(intermediate)).size) throw new Error('Промежуточный документ не создан.');
+    sourcePath = intermediate;
+  }
+  const args = [`-env:UserInstallation=${profile}`, '--headless', '--convert-to', 'pdf:writer_pdf_Export', '--outdir', workDir, sourcePath];
   if (HOSTED && legacyDoc && process.platform === 'linux') await runMemoryGuardedOffice(args, options);
   else await execFileAsync('soffice', args, options);
   const output = path.join(workDir, `${path.basename(inputPath, path.extname(inputPath))}.pdf`);
