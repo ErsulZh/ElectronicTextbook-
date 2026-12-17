@@ -484,14 +484,28 @@ async function runMemoryGuardedOffice(args, options) {
   // while allowing the kernel to reclaim inactive filesystem cache.
   return new Promise((resolve, reject) => {
     let stoppedForMemory = false;
+    let timedOut = false;
     let checking = false;
-    const child = execFile('soffice', args, { ...options, detached: true }, error => {
+    let timer;
+    let deadline;
+    const child = execFile('soffice', args, { ...options, timeout: 0, detached: true }, error => {
       clearInterval(timer);
+      clearTimeout(deadline);
       if (stoppedForMemory) reject(new Error('Превышен предел памяти преобразования.'));
+      else if (timedOut) reject(new Error('Превышено время преобразования документа.'));
       else if (error) reject(error);
       else resolve();
     });
-    const timer = setInterval(async () => {
+    const stopGroup = () => {
+      try { process.kill(-child.pid, 'SIGKILL'); } catch (_) { child.kill('SIGKILL'); }
+    };
+    deadline = setTimeout(() => {
+      if (child.exitCode !== null || stoppedForMemory) return;
+      timedOut = true;
+      stopGroup();
+    }, options.timeout);
+    deadline.unref();
+    timer = setInterval(async () => {
       if (checking || child.exitCode !== null || stoppedForMemory) return;
       checking = true;
       try {
@@ -518,7 +532,7 @@ async function runMemoryGuardedOffice(args, options) {
         } catch (_) { /* The converter may have already finished. */ }
         if ((used > 465 * 1024 * 1024 || rss > 390 * 1024 * 1024) && child.exitCode === null) {
           stoppedForMemory = true;
-          try { process.kill(-child.pid, 'SIGKILL'); } catch (_) { child.kill('SIGKILL'); }
+          stopGroup();
         }
       } catch (_) { /* A non-cgroup host still has the normal timeout. */ }
       finally { checking = false; }

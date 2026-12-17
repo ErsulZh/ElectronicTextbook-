@@ -152,6 +152,9 @@ async function importFile(selectedFile) {
     return;
   }
   importing = true;
+  $('#loading p').textContent = extension === '.doc'
+    ? 'Большой DOC с формулами может готовиться несколько минут. При повторном открытии ожидание обычно меньше.'
+    : 'Анализируем документ и создаём удобные страницы.';
   $('#loading').hidden = false;
   $('#openFile').disabled = true;
   $('#newFile').disabled = true;
