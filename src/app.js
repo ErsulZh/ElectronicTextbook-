@@ -602,7 +602,7 @@ async function loadPdf(file) {
         };
         await flatten(outline);
       }
-      if (!nextToc.length) nextToc.push(...await detectPdfToc(pdf));
+      if (!nextToc.length) nextToc.push(...await detectPrintedContents(pdf));
     }
     const nextImportNotices = [];
     if (!nextToc.length) {
@@ -618,15 +618,48 @@ async function loadPdf(file) {
 
 function pdfTextLineDetails(items) {
   const grouped = new Map();
+  const measure = document.createElement('canvas').getContext('2d');
   items.filter(item => item.str?.trim()).forEach(item => {
     const y = Math.round((item.transform?.[5] || 0) * 2) / 2;
     const row = grouped.get(y) || [];
-    row.push({ x: item.transform?.[4] || 0, text: item.str });
+    row.push({ x: item.transform?.[4] || 0, width: item.width || 0, fontSize: Math.abs(item.transform?.[0] || 0), text: item.str });
     grouped.set(y, row);
   });
   return [...grouped.entries()]
     .sort((a, b) => b[0] - a[0])
-    .map(([y, row]) => ({ y, text: cleanText(row.sort((a, b) => a.x - b.x).map(part => part.text).join(' ')) }))
+    .map(([y, row]) => {
+      // Some PDF exporters draw fallback-font letters on top of spaces inside
+      // another text run. Restore those letters at the overlapping position.
+      for (const child of row) {
+        if (!/^\S{1,3}$/.test(child.text)) continue;
+        const parent = row.find(part => part !== child && /\s/.test(part.text)
+          && child.x >= part.x && child.x + child.width <= part.x + part.width + 1);
+        if (!parent) continue;
+        measure.font = `${parent.fontSize || 12}px serif`;
+        const fullWidth = measure.measureText(parent.text).width || 1;
+        const spaces = [...parent.text].map((char, index) => char === ' ' ? index : -1).filter(index => index >= 0);
+        if (!spaces.length) continue;
+        const at = spaces.reduce((best, index) => {
+          const position = parent.x + parent.width * measure.measureText(parent.text.slice(0, index)).width / fullWidth;
+          const bestPosition = parent.x + parent.width * measure.measureText(parent.text.slice(0, best)).width / fullWidth;
+          return Math.abs(position - child.x) < Math.abs(bestPosition - child.x) ? index : best;
+        });
+        parent.text = parent.text.slice(0, at) + child.text + parent.text.slice(at + 1);
+        child.consumed = true;
+      }
+      let text = '';
+      let previous = null;
+      for (const part of row.filter(part => !part.consumed).sort((a, b) => a.x - b.x)) {
+        // LibreOffice frequently emits one Kazakh glyph as a separate PDF text item.
+        // Its bounding box touches its neighbours, unlike a real inter-word gap.
+        const gap = previous ? part.x - (previous.x + previous.width) : 0;
+        if (previous && gap > Math.max(1, Math.min(previous.fontSize, part.fontSize) * 0.18)
+          && !/\s$/.test(text) && !/^\s/.test(part.text)) text += ' ';
+        text += part.text;
+        previous = part;
+      }
+      return { y, text: cleanText(text) };
+    })
     .filter(line => line.text);
 }
 
@@ -641,7 +674,10 @@ function parsePrintedContentsEntry(line) {
   const title = cleanText(match[1].replace(/[.·•…\s]+$/g, ''));
   const printedPage = parsePrintedPageNumber(match[2]);
   const letters = (title.match(/[A-Za-zА-ЯӘІҢҒҮҰҚӨҺа-яәіңғүұқөһ]/g) || []).length;
-  if (!printedPage || title.length < 4 || letters < 3) return null;
+  // Tables may vertically centre the title while its section and page numbers
+  // are on the line above. The following lines complete this numbered entry.
+  const numberedOnly = /^\d+(?:\s*\.\s*\d+)+\.?$/.test(title);
+  if (!printedPage || (!numberedOnly && (title.length < 4 || letters < 3))) return null;
   return { title, printedPage };
 }
 
@@ -671,6 +707,7 @@ async function detectPrintedContents(pdf) {
   const entries = [];
   let contentsStarted = false;
   let contentsStartPage = 0;
+  let contentsEndPage = 0;
   let activeEntry = null;
   let pendingTitle = '';
   let consecutiveNonEntries = 0;
@@ -689,7 +726,7 @@ async function detectPrintedContents(pdf) {
   const resolve = async () => {
     const rawEntries = finish();
     if (rawEntries.length < 2) return [];
-    return mapPrintedContentsToPages(pdf, rawEntries);
+    return mapPrintedContentsToPages(pdf, rawEntries, contentsEndPage);
   };
 
   // A contents block may occupy several consecutive leaves. We do not treat each page
@@ -717,6 +754,7 @@ async function detectPrintedContents(pdf) {
 
       const parsed = parsePrintedContentsEntry(text);
       if (parsed) {
+        contentsEndPage = pageNumber;
         commitActive();
         activeEntry = { title: pendingTitle ? appendTocText(pendingTitle, parsed.title) : parsed.title, printedPage: parsed.printedPage };
         pendingTitle = '';
@@ -758,17 +796,43 @@ function topicLevelFromTitle(title) {
   return numbering[3] ? 3 : numbering[2] ? 2 : 1;
 }
 
-async function mapPrintedContentsToPages(pdf, entries) {
+async function mapPrintedContentsToPages(pdf, entries, contentsEndPage = 0) {
   const wanted = new Set(entries.map(entry => entry.printedPage));
   const pageByPrintedNumber = new Map();
-  for (let pageNumber = 1; pageNumber <= Math.min(pdf.numPages, 600) && pageByPrintedNumber.size < wanted.size; pageNumber++) {
+  const normalized = value => cleanText(value).toLocaleLowerCase().replace(/[^a-zа-яәіңғүұқөһ0-9]+/g, ' ').trim();
+  const candidates = entries.map(entry => {
+    const number = /^(\d+)\s*\.\s*(\d+)(?:\s*\.\s*(\d+))?/.exec(entry.title);
+    const words = [...new Set(normalized(entry.title.replace(/^\d+(?:\s*\.\s*\d+)*\.?/, '')).split(' ').filter(word => word.length >= 4))];
+    const chapter = /^(\d+)\s*[-–.]?\s*(тарау|глава|бөлім|chapter)(?:\s|$)/i.exec(entry.title);
+    return { number, words, chapter, title: normalized(entry.title), best: null };
+  });
+  for (let pageNumber = 1; pageNumber <= Math.min(pdf.numPages, 600); pageNumber++) {
     const details = pdfTextLineDetails((await (await pdf.getPage(pageNumber)).getTextContent()).items);
     const edgeLines = [...details.slice(0, 3), ...details.slice(-3)].map(line => parsePrintedPageNumber(line.text)).filter(Number.isInteger);
     edgeLines.forEach(number => { if (wanted.has(number) && !pageByPrintedNumber.has(number)) pageByPrintedNumber.set(number, pageNumber - 1); });
+    if (pageNumber <= contentsEndPage) continue;
+    details.forEach((line, index) => {
+      const lineNumber = /^(\d+)\s*\.\s*(\d+)(?:\s*\.\s*(\d+))?(?:\s|\.|$)/.exec(line.text);
+      const lineText = normalized(line.text);
+      const lineWords = new Set(normalized(details.slice(index, index + 3).map(item => item.text).join(' ')).split(' '));
+      candidates.forEach((candidate, entryIndex) => {
+        const matched = candidate.words.filter(word => lineWords.has(word)).length;
+        const score = candidate.words.length ? matched / candidate.words.length : 0;
+        if (candidate.number) {
+          if (!lineNumber || candidate.number.slice(1).join('.') !== lineNumber.slice(1).join('.') || matched < 2 || score < 0.55) return;
+        } else if (candidate.chapter) {
+          if (!lineText.startsWith(`${candidate.chapter[1]} ${candidate.chapter[2].toLocaleLowerCase()}`) || matched < 2 || score < 0.7) return;
+        } else if (lineText !== candidate.title) return;
+        const distance = Math.abs(pageNumber - entries[entryIndex].printedPage);
+        if (!candidate.best || score > candidate.best.score || (score === candidate.best.score && distance < candidate.best.distance)) {
+          candidate.best = { page: pageNumber - 1, score, distance };
+        }
+      });
+    });
   }
   return entries
-    .map(entry => {
-      const page = pageByPrintedNumber.get(entry.printedPage) ?? (entry.printedPage >= 1 && entry.printedPage <= pdf.numPages ? entry.printedPage - 1 : null);
+    .map((entry, index) => {
+      const page = candidates[index].best?.page ?? pageByPrintedNumber.get(entry.printedPage) ?? (entry.printedPage >= 1 && entry.printedPage <= pdf.numPages ? entry.printedPage - 1 : null);
       return page === null ? null : { title: entry.title, level: topicLevelFromTitle(entry.title), page };
     })
     .filter(Boolean)

@@ -17,6 +17,9 @@ const legacyDocFile = path.join(process.cwd(), 'Тест', '1-2 лекция.doc
 const pdfFile = path.join(process.cwd(), 'Тест', 'УМКД Android -де мобильді қосымшаларды әзірлеу 03.09.2026.pdf');
 const contentsFixture = path.join(process.cwd(), 'fixtures', 'pagination-contents.html');
 const semanticsFixture = path.join(process.cwd(), 'fixtures', 'pagination-semantics.html');
+// Optional real LibreOffice output, so the same regression can be checked
+// without converting the large personal book during every test run.
+const libreOfficeBook = process.env.TEXTBOOK_LIBREOFFICE_PDF;
 
 function startServer() {
   return new Promise((resolve, reject) => {
@@ -195,6 +198,28 @@ async function main() {
     assertPrintedContentsTopics(report, 'Большой Word-документ');
     const jumpIndexes = [...new Set([0, 1, 2, Math.floor(report.topics.length / 2), report.topics.length - 1])].filter(index => index >= 0 && index < report.topics.length);
     await assertTocNavigation(page, jumpIndexes);
+
+    if (libreOfficeBook) {
+      assert.ok(fs.existsSync(libreOfficeBook), 'Не найден PDF книги после LibreOffice.');
+      const mimicHostedImport = async route => {
+        const response = await route.fetch();
+        const result = await response.json();
+        await route.fulfill({ response, json: { ...result, renderMode: 'original-layout' } });
+      };
+      await page.route('**/api/import?*', mimicHostedImport);
+      await importPdfAndWait(page, libreOfficeBook);
+      await page.unroute('**/api/import?*', mimicHostedImport);
+      const hostedTopics = await page.locator('.toc-item').evaluateAll(items => items.map(item => ({ title: item.textContent.trim(), page: Number(item.dataset.page) })));
+      assertPrintedContentsTopics({ topics: hostedTopics.map(item => item.title) }, 'Книга после LibreOffice');
+      assert.equal(hostedTopics.length, 47, 'Пункты содержания книги пропали или объединились.');
+      for (const [prefix, expectedPage] of [['1.2 ', 8], ['4.2 ', 61], ['5.3 ', 77], ['6.3 ', 94], ['6.4 ', 97], ['ГЛОССАРИЙ', 102]]) {
+        const topic = hostedTopics.find(item => item.title.startsWith(prefix));
+        assert.ok(topic, `Не найден пункт ${prefix}.`);
+        assert.equal(topic.page, expectedPage, `Пункт ${prefix} ведёт не к своему заголовку после изменения вёрстки.`);
+      }
+      assert.ok(hostedTopics.some(item => item.title.includes('өндіру, бөлу және тұтыну')), 'Буквы внутри казахских слов восстановлены неправильно.');
+      assert.ok(hostedTopics.find(item => item.title.startsWith('6.3 ')).title.includes('қыздыру'), 'Потерян текст пункта 6.3 из таблицы содержания.');
+    }
 
     await importPdfAndWait(page, noContentsWordFile);
     await page.locator('#importNotice').waitFor({ state: 'visible' });

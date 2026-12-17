@@ -32,6 +32,7 @@ const FORMAT_SUPPORT = require('./src/format-support.json').formats;
 const FORMAT_BY_EXTENSION = new Map(FORMAT_SUPPORT.flatMap(format => format.extensions.map(extension => [extension, format])));
 const SUPPORTED_EXTENSIONS = new Set(FORMAT_BY_EXTENSION.keys());
 const WORD_LAYOUT_EXTENSIONS = new Set(['.docx', '.docm', '.dotx', '.doc', '.dot', '.dotm', '.docb', '.rtf']);
+const HOSTED_LAYOUT_EXTENSIONS = new Set([...WORD_LAYOUT_EXTENSIONS, '.odt']);
 const uploads = new Map();
 const SESSION_TOKEN = toBase64Url(crypto.randomBytes(32));
 let activeImports = 0;
@@ -203,13 +204,13 @@ async function handleImport(request, response, url) {
     uploads.set(id, record);
     const context = { workDir, assetUrl, name, extension, formatInfo: FORMAT_BY_EXTENSION.get(extension) };
     if (extension === '.pdf') return sendJson(response, 200, { id, name, extension, size, pdfUrl: `/api/file/${id}`, document: createPdfDocumentModel(name) });
-    if (HOSTED && WORD_LAYOUT_EXTENSIONS.has(extension)) {
+    if (HOSTED && HOSTED_LAYOUT_EXTENSIONS.has(extension)) {
       try {
         record.renderedPdfPath = await convertWithLibreOffice(inputPath, workDir);
         return sendJson(response, 200, { id, name, extension, size, notices: [], document: createPdfDocumentModel(name), pdfUrl: `/api/rendered/${id}`, renderMode: 'original-layout' });
       } catch (error) {
         console.error('Не удалось преобразовать документ в PDF:', error.message);
-        if (!['.doc', '.docx', '.docm', '.dotx'].includes(extension)) throw new Error('Не удалось преобразовать документ. Сохраните его как PDF и повторите попытку.');
+        if (!['.doc', '.docx', '.docm', '.dotx', '.odt'].includes(extension)) throw new Error('Не удалось преобразовать документ. Сохраните его как PDF и повторите попытку.');
       }
     }
     const exactWordLayout = WORD_LAYOUT_EXTENSIONS.has(extension) && await isMicrosoftWordAvailable();
