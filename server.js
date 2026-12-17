@@ -210,6 +210,7 @@ async function handleImport(request, response, url) {
         return sendJson(response, 200, { id, name, extension, size, notices: [], document: createPdfDocumentModel(name), pdfUrl: `/api/rendered/${id}`, renderMode: 'original-layout' });
       } catch (error) {
         console.error('Не удалось преобразовать документ в PDF:', error.message);
+        if (extension === '.doc') throw new Error('Не удалось открыть DOC с сохранением страниц и формул. Сохраните документ в Word как DOCX или PDF и попробуйте снова.');
         if (!['.doc', '.docx', '.docm', '.dotx', '.odt'].includes(extension)) throw new Error('Не удалось преобразовать документ. Сохраните его как PDF и повторите попытку.');
       }
     }
@@ -406,12 +407,53 @@ async function convertWordToPdf(inputPath, workDir) {
 
 async function convertWithLibreOffice(inputPath, workDir) {
   const { pathToFileURL } = require('url');
-  const profile = pathToFileURL(path.join(workDir, 'profile')).href;
-  await execFileAsync('soffice', [`-env:UserInstallation=${profile}`, '--headless', '--convert-to', 'pdf:writer_pdf_Export', '--outdir', workDir, inputPath], { timeout: 120000, maxBuffer: 1024 * 1024 });
+  const profilePath = path.join(workDir, 'profile');
+  const legacyDoc = path.extname(inputPath).toLowerCase() === '.doc';
+  if (legacyDoc) {
+    // Keep the original embedded formula previews rather than expanding hundreds
+    // of editable MathType objects in memory. This profile is private to the job.
+    const userPath = path.join(profilePath, 'user');
+    await fsp.mkdir(userPath, { recursive: true });
+    await fsp.writeFile(path.join(userPath, 'registrymodifications.xcu'), `<?xml version="1.0" encoding="UTF-8"?><oor:items xmlns:oor="http://openoffice.org/2001/registry"><item oor:path="/org.openoffice.Office.Common/Filter/Microsoft/Import"><prop oor:name="MathTypeToMath" oor:op="fuse"><value>false</value></prop></item></oor:items>`);
+  }
+  const profile = pathToFileURL(profilePath).href;
+  const options = { timeout: 150000, maxBuffer: 1024 * 1024, env: { ...process.env, MALLOC_ARENA_MAX: '2', SAL_USE_VCLPLUGIN: 'svp' } };
+  const args = [`-env:UserInstallation=${profile}`, '--headless', '--convert-to', 'pdf:writer_pdf_Export', '--outdir', workDir, inputPath];
+  if (HOSTED && legacyDoc && process.platform === 'linux') await runMemoryGuardedOffice(args, options);
+  else await execFileAsync('soffice', args, options);
   const output = path.join(workDir, `${path.basename(inputPath, path.extname(inputPath))}.pdf`);
   const stat = await fsp.stat(output);
   if (!stat.size) throw new Error('PDF не создан');
   return output;
+}
+
+async function runMemoryGuardedOffice(args, options) {
+  // Render can restart the whole service on OOM. Stop the converter first,
+  // while allowing the kernel to reclaim inactive filesystem cache.
+  return new Promise((resolve, reject) => {
+    let stoppedForMemory = false;
+    let checking = false;
+    const child = execFile('soffice', args, { ...options, detached: true }, error => {
+      clearInterval(timer);
+      if (stoppedForMemory) reject(new Error('Превышен предел памяти преобразования.'));
+      else if (error) reject(error);
+      else resolve();
+    });
+    const timer = setInterval(async () => {
+      if (checking || child.exitCode !== null || stoppedForMemory) return;
+      checking = true;
+      try {
+        const [usage, stats] = await Promise.all([fsp.readFile('/sys/fs/cgroup/memory.current', 'utf8'), fsp.readFile('/sys/fs/cgroup/memory.stat', 'utf8')]);
+        const inactiveFile = Number(/^inactive_file\s+(\d+)$/m.exec(stats)?.[1] || 0);
+        if (Number(usage) - inactiveFile > 465 * 1024 * 1024 && child.exitCode === null) {
+          stoppedForMemory = true;
+          try { process.kill(-child.pid, 'SIGKILL'); } catch (_) { child.kill('SIGKILL'); }
+        }
+      } catch (_) { /* A non-cgroup-v2 host still has the normal timeout. */ }
+      finally { checking = false; }
+    }, 200);
+    timer.unref();
+  });
 }
 
 async function runWordConversion(inputPath, outputPath, format) {
