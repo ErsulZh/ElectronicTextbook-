@@ -225,13 +225,21 @@ async function main() {
 
     if (libreOfficeBook) {
       assert.ok(fs.existsSync(libreOfficeBook), 'Не найден PDF книги после LibreOffice.');
+      let uploads = 0;
+      const mockFile = { name: 'hosted.docx', mimeType: 'application/octet-stream', buffer: Buffer.from('mock DOCX 1') };
       const mimicHostedImport = async route => {
-        const response = await route.fetch();
-        const result = await response.json();
-        await route.fulfill({ response, json: { ...result, renderMode: 'original-layout' } });
+        uploads++;
+        await route.fulfill({ json: { name: mockFile.name, renderMode: 'original-layout', pdfUrl: '/mock-render.pdf' } });
       };
+      await page.route('**/mock-render.pdf', route => route.fulfill({ path: libreOfficeBook, contentType: 'application/pdf' }));
       await page.route('**/api/import?*', mimicHostedImport);
-      await importPdfAndWait(page, libreOfficeBook);
+      await importPdfAndWait(page, mockFile);
+      await importPdfAndWait(page, { ...mockFile, name: 'copy.docx' });
+      assert.equal(uploads, 1, 'Повторная загрузка отправила тот же файл на сервер.');
+      assert.match(await page.title(), /^copy\.docx/);
+      assert.equal(await page.locator('.toc-item').count(), 47);
+      await importPdfAndWait(page, { ...mockFile, buffer: Buffer.from('mock DOCX 2') });
+      assert.equal(uploads, 2, 'Изменённый файл получил устаревшую копию.');
       await page.unroute('**/api/import?*', mimicHostedImport);
       const hostedTopics = await page.locator('.toc-item').evaluateAll(items => items.map(item => ({ title: item.textContent.trim(), page: Number(item.dataset.page) })));
       assertPrintedContentsTopics({ topics: hostedTopics.map(item => item.title) }, 'Книга после LibreOffice');
@@ -302,7 +310,12 @@ async function main() {
 
     await page.setViewportSize({ width: 1440, height: 980 });
     await page.waitForTimeout(1_100);
+    let pdfUploads = 0;
+    const countUploads = request => { if (request.method() === 'POST') pdfUploads++; };
+    page.on('request', countUploads);
     await importPdfAndWait(page, pdfFile);
+    page.off('request', countUploads);
+    assert.equal(pdfUploads, 0, 'PDF отправлен на сервер.');
     const pdfStart = await pageCounter(page);
     assert.ok(pdfStart.total > 1, 'Реальный PDF не содержит нескольких страниц.');
     assert.equal(pdfStart.current, 1, 'PDF должен открываться с первой страницы.');

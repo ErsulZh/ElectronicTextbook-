@@ -22,6 +22,9 @@ let importNotices = [], resizeTimer = null, importNoticeTimer = null, importNoti
 const renderedPdfPages = new Set();
 let sessionToken = null, currentImportId = null;
 let activePdf = null;
+const maxCacheBytes = 24 * 1024 * 1024;
+const recentPdfs = new Map();
+const cacheLifetime = 10 * 60 * 1000;
 
 void loadFormatSupport();
 
@@ -120,6 +123,68 @@ async function disposePdf(pdf) {
   try { await pdf?.destroy?.(); } catch (_) { /* A closed PDF worker needs no further action. */ }
 }
 
+// Only reuse a conversion for identical bytes and the same import format.
+async function conversionKey(file, extension) {
+  if (!/^\.(docx?|doc[mb]|dot[mx]?|rtf|odt)$/.test(extension) ||
+      !window.crypto?.subtle || file.size > 25 * 1024 * 1024) return null;
+  try {
+    const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+    return extension + ':' + Array.from(new Uint8Array(digest)).join('-');
+  } catch (_) { return null; }
+}
+
+async function rememberPdf(key, pdf) {
+  try {
+    // Let PDF.js finish its own range requests. Never download the PDF twice.
+    const { length } = await pdf.getDownloadInfo();
+    if (!length || length > maxCacheBytes || pdf !== activePdf) return;
+    const data = await pdf.getData();
+    if (data.length !== length || pdf !== activePdf) return;
+    const blob = new Blob([data], { type: 'application/pdf' });
+    let size = blob.size;
+    for (const entry of recentPdfs.values()) size += entry.blob.size;
+    for (const [oldKey, entry] of recentPdfs) {
+      if (size <= maxCacheBytes) break;
+      size -= entry.blob.size;
+      recentPdfs.delete(oldKey);
+    }
+    const entry = { blob, expires: Date.now() + cacheLifetime };
+    recentPdfs.set(key, entry);
+    setTimeout(() => {
+      if (recentPdfs.get(key) === entry) recentPdfs.delete(key);
+    }, cacheLifetime);
+  } catch (_) { /* Closing a book during download cancels caching. */ }
+}
+
+async function openSource(file, extension, key) {
+  if (extension === '.pdf' && file.size <= 25 * 1024 * 1024) {
+    const signature = new Uint8Array(await file.slice(0, 5).arrayBuffer());
+    if (String.fromCharCode(...signature) !== '%PDF-') throw new Error('Расширение PDF не соответствует содержимому файла.');
+    return { name: file.name, pdfBlob: file };
+  }
+  const cached = recentPdfs.get(key);
+  if (cached && cached.expires > Date.now()) {
+    return { name: file.name, pdfBlob: cached.blob, renderMode: 'original-layout' };
+  }
+  const format = formatByExtension.get(extension);
+  if (format?.status === 'requires-word') {
+    const capabilities = await getServerCapabilities();
+    if (!capabilities.wordConversionAvailable) throw new Error(`Для ${format.label} нужен установленный Microsoft Word. Сохраните файл как DOCX или PDF либо установите Word.`);
+  }
+  const token = await getSessionToken();
+  const response = await fetch(`/api/import?name=${encodeURIComponent(file.name)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream', 'X-Textbook-Token': token },
+    body: file
+  });
+  let imported;
+  try { imported = await response.json(); } catch (_) {
+    throw new Error('Сервер не смог завершить обработку. Возможно, книге не хватило памяти сервера. Попробуйте PDF или файл меньшего размера.');
+  }
+  if (!response.ok) throw new Error(imported.error || 'Сервер не смог прочитать файл.');
+  return imported;
+}
+
 function setTocPanelVisibility(open, { moveFocus = false } = {}) {
   const panel = $('#tocPanel');
   const toggle = $('#tocToggle');
@@ -152,8 +217,8 @@ async function importFile(selectedFile) {
     return;
   }
   importing = true;
-  $('#loading p').textContent = extension === '.doc'
-    ? 'Большой DOC с формулами может готовиться несколько минут. При повторном открытии ожидание обычно меньше.'
+  $('#loading p').textContent = /^\.docx?$/.test(extension)
+    ? 'Первое открытие большой книги с формулами может занять несколько минут.'
     : 'Анализируем документ и создаём удобные страницы.';
   $('#loading').hidden = false;
   $('#openFile').disabled = true;
@@ -162,24 +227,10 @@ async function importFile(selectedFile) {
   let importedId = null;
   let prepared = null;
   try {
-    const format = formatByExtension.get(extension);
-    if (format?.status === 'requires-word') {
-      const capabilities = await getServerCapabilities();
-      if (!capabilities.wordConversionAvailable) throw new Error(`Для ${format.label} нужен установленный Microsoft Word. Сохраните файл как DOCX или PDF либо установите Word.`);
-    }
-    const token = await getSessionToken();
-    const response = await fetch(`/api/import?name=${encodeURIComponent(selectedFile.name)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream', 'X-Textbook-Token': token },
-      body: selectedFile
-    });
-    let imported;
-    try { imported = await response.json(); } catch (_) {
-      throw new Error('Сервер не смог завершить обработку. Возможно, книге не хватило памяти сервера. Попробуйте PDF или файл меньшего размера.');
-    }
-    if (!response.ok) throw new Error(imported.error || 'Сервер не смог прочитать файл.');
+    const key = await conversionKey(selectedFile, extension);
+    const imported = await openSource(selectedFile, extension, key);
     importedId = imported.id;
-    const loading = imported.pdfUrl ? loadPdf(imported) : loadDocument(imported);
+    const loading = imported.pdfUrl || imported.pdfBlob ? loadPdf(imported) : loadDocument(imported);
     const timeoutMs = imported.renderMode === 'original-layout' ? 180000 : 90000;
     const timeoutError = new Error('Превышено время ожидания. Попробуйте открыть другой файл.');
     let timeoutId;
@@ -202,6 +253,7 @@ async function importFile(selectedFile) {
     renderImportNotice();
     createBook();
     if (activePdf) void populatePdfToc(activePdf, imported.renderMode === 'original-layout');
+    if (key && imported.pdfUrl && imported.renderMode === 'original-layout') void rememberPdf(key, activePdf);
     const previousImportId = currentImportId;
     currentImportId = imported.id;
     if (previousImportId && previousImportId !== currentImportId) void releaseImport(previousImportId);
@@ -582,7 +634,8 @@ function getTopic(node, hintsByTitle = new Map(), allowInferred = true) {
 }
 
 async function loadPdf(file) {
-  const pdf = await pdfjsLib.getDocument({ url: file.pdfUrl, isEvalSupported: false, enableXfa: false }).promise;
+  const source = file.pdfBlob ? { data: new Uint8Array(await file.pdfBlob.arrayBuffer()) } : { url: file.pdfUrl };
+  const pdf = await pdfjsLib.getDocument({ ...source, isEvalSupported: false, enableXfa: false }).promise;
   try {
     if (pdf.numPages > 1200) throw new Error('PDF содержит больше 1200 страниц. Разделите материал на части.');
     const nextPages = Array.from({ length: pdf.numPages }, (_, index) => ({ type: 'pdf', pdf, pageNumber: index + 1 }));

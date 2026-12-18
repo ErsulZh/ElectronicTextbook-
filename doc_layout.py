@@ -8,6 +8,54 @@ import zlib
 
 import olefile
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from docx_layout import grayscale_png
+
+
+def compact_scans(data):
+    # Word 97 inline PICF + OfficeArtSpContainer + FBSE + compressed EMF.
+    # Only rewrite a complete, self-contained, single-reference picture.
+    total = count = 0
+    for match in re.finditer(b"\x40\x3d\x1a\xf0", data):
+        i = match.start()
+        pic = i - 168
+        if pic < 0 or i+58 > len(data) or data[pic+4:pic+8] != b"D\0d\0":
+            continue
+        size = u32(data, i+4)
+        end = i+8+size
+        if (size <= 50 or end > len(data) or u32(data, pic) != end-pic or
+                data[i-44:i-40] != b"\x22\x00\x07\xf0" or u32(data, i-40) != size+44 or
+                data[i-36:i-34] != b"\x02\x04" or data[i-34:i-18] != data[i+8:i+24] or
+                u32(data, i-16) != size+8 or u32(data, i-12) != 1 or u32(data, i-8) != i-100 or
+                u32(data, i+52) != size-50 or data[i+56:i+58] != b"\0\xfe"):
+            continue
+        length = u32(data, i+24)
+        if not 1024**2 < length <= 42*1024**2:
+            continue
+        total += length
+        if total > 100*1024**2:
+            break
+        decoder = zlib.decompressobj()
+        try:
+            raw = decoder.decompress(data[i+58:end], length+1)
+        except zlib.error:
+            continue
+        if not decoder.eof or len(raw) != length or decoder.unused_data:
+            continue
+        png = grayscale_png(raw)
+        del raw
+        if not png or len(png)+17 > size:
+            continue
+        # The remaining space is outside the new PICF. No stream offset moves.
+        n = len(png)+17
+        struct.pack_into("<I", data, pic, 176+n)
+        struct.pack_into("<HHIBB", data, i-44, 0x62, 0xf007, n+44, 6, 6)
+        struct.pack_into("<I", data, i-16, n+8)
+        struct.pack_into("<HHI", data, i, 0x6e00, 0xf01e, n)
+        data[i+24:i+8+n] = b"\xff" + png
+        count += 1
+    return count
+
 
 def u32(data, pos):
     return struct.unpack_from("<I", data, pos)[0]
@@ -163,12 +211,17 @@ def prepare(source, target):
         if drawings:
             doc.write_stream(table_name, bytes(table))
         objects = doc.exists("ObjectPool")
-        previews = 0
-        if objects and doc.exists("Data"):
-            previews = equation_previews(word, table, doc.openstream("Data").read())
+        previews = scans = 0
+        if doc.exists("Data"):
+            data = bytearray(doc.openstream("Data").read())
+            scans = compact_scans(data)
+            if scans:
+                doc.write_stream("Data", bytes(data))
+            if objects:
+                previews = equation_previews(word, table, data)
             if previews:
                 doc.write_stream("WordDocument", bytes(word))
-        return drawings, previews, objects
+        return drawings, previews, objects, scans
 
 
 if __name__ == "__main__":

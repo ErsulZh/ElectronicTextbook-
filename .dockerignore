@@ -3,5 +3,6 @@
 !package-lock.json
 !server.js
 !doc_layout.py
+!docx_layout.py
 !src/
 !src/**

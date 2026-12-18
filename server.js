@@ -458,12 +458,12 @@ async function prepareHostedDoc(inputPath, workDir) {
   const copy = path.join(workDir, 'layout.doc');
   try {
     const { stdout } = await execFileAsync('python3', ['-I', path.join(ROOT, 'doc_layout.py'), inputPath, copy],
-      { timeout: 10000, maxBuffer: 65536 });
-    const result = /^(\d+) (\d+) (True|False)$/.exec(stdout.trim());
+      { timeout: 20000, maxBuffer: 65536 });
+    const result = /^(\d+) (\d+) (True|False) (\d+)$/.exec(stdout.trim());
     if (!result) throw new Error('Invalid layout report');
-    const [, drawings, previews, objects] = result;
-    console.log(`DOC: исправлено привязок ${drawings}, векторных формул ${previews}`);
-    return { source: +drawings || +previews ? copy : inputPath, staged: objects === 'True' && !+previews };
+    const [, drawings, previews, objects, scans] = result;
+    console.log(`DOC: исправлено привязок ${drawings}, векторных формул ${previews}, монохромных рисунков ${scans}`);
+    return { source: +drawings || +previews || +scans ? copy : inputPath, staged: objects === 'True' && !+previews, scans: +scans };
   } catch (_) {
     console.warn('Подготовка DOC недоступна, используется стандартный импорт.');
     return { source: inputPath, staged: true };
@@ -477,10 +477,10 @@ async function convertWithLibreOffice(inputPath, workDir) {
   const profile = pathToFileURL(profilePath).href;
   const options = { timeout: 150000, maxBuffer: 1024 * 1024, env: { ...process.env, MALLOC_ARENA_MAX: '2', SAL_USE_VCLPLUGIN: 'svp' } };
   if (guardedDoc) {
-    const { source, staged } = await prepareHostedDoc(inputPath, workDir);
+    const { source, staged, scans } = await prepareHostedDoc(inputPath, workDir);
     if (!staged) {
       try {
-        return await exportOfficePdf(source, workDir, profile, options, true);
+        return await exportOfficePdf(source, workDir, profile, options, true, scans);
       } catch (error) {
         console.warn('Повторный импорт DOC через DOCX:', error.message);
       }
@@ -490,17 +490,43 @@ async function convertWithLibreOffice(inputPath, workDir) {
     const fallbackDir = path.join(workDir, 'fallback');
     await fsp.mkdir(fallbackDir);
     const fallbackProfile = pathToFileURL(path.join(fallbackDir, 'profile')).href;
-    const intermediate = path.join(fallbackDir, 'source.docx');
-    const args = [`-env:UserInstallation=${fallbackProfile}`, '--headless', '--convert-to', 'docx:MS Word 2007 XML', '--outdir', fallbackDir, inputPath];
+    const intermediate = path.join(fallbackDir, path.parse(source).name + '.docx');
+    const args = [`-env:UserInstallation=${fallbackProfile}`, '--headless', '--convert-to', 'docx:MS Word 2007 XML', '--outdir', fallbackDir, source];
     await runMemoryGuardedOffice(args, options);
     if (!(await fsp.stat(intermediate)).size) throw new Error('Промежуточный документ не создан.');
-    return exportOfficePdf(intermediate, fallbackDir, fallbackProfile, options, true);
+    return exportOfficePdf(intermediate, fallbackDir, fallbackProfile, options, true, scans);
+  }
+  const extension = path.extname(inputPath).toLowerCase();
+  if (HOSTED && process.platform === 'linux' && /^\.do[ct][xm]$/.test(extension) &&
+      (await fsp.stat(inputPath)).size >= 96 * 1024) {
+    const copy = path.join(workDir, 'layout' + extension);
+    try {
+      const { stdout } = await execFileAsync('python3', ['-I', path.join(ROOT, 'docx_layout.py'), inputPath, copy],
+        { timeout: 20000, maxBuffer: 65536 });
+      const result = /^(\d+) (\d+)$/.exec(stdout.trim());
+      if (result && (+result[1] || +result[2])) {
+        console.log(`OOXML: векторных формул ${result[1]}, монохромных рисунков ${result[2]}`);
+        return await exportOfficePdf(copy, workDir, profile, options, true, +result[2]);
+      }
+    } catch (_) {
+      console.warn('Используется обычное преобразование OOXML.');
+    } finally {
+      await fsp.unlink(copy).catch(() => {});
+    }
   }
   return exportOfficePdf(inputPath, workDir, profile, options, false);
 }
 
-async function exportOfficePdf(sourcePath, workDir, profile, options, guardedDoc) {
-  const args = [`-env:UserInstallation=${profile}`, '--headless', '--convert-to', 'pdf:writer_pdf_Export', '--outdir', workDir, sourcePath];
+async function exportOfficePdf(sourcePath, workDir, profile, options, guardedDoc, scans = 0) {
+  // Resampling high-resolution monochrome plates creates very large RGB
+  // buffers. Preserve the original pixels and let the PDF writer deflate them.
+  const filter = scans
+    ? 'pdf:writer_pdf_Export:' + JSON.stringify({
+      UseLosslessCompression: { type: 'boolean', value: 'true' },
+      ReduceImageResolution: { type: 'boolean', value: 'false' }
+    })
+    : 'pdf:writer_pdf_Export';
+  const args = [`-env:UserInstallation=${profile}`, '--headless', '--convert-to', filter, '--outdir', workDir, sourcePath];
   if (guardedDoc) await runMemoryGuardedOffice(args, options);
   else await execFileAsync('soffice', args, options);
   const output = path.join(workDir, `${path.parse(sourcePath).name}.pdf`);
@@ -550,9 +576,10 @@ async function runMemoryGuardedOffice(args, options) {
             used = Number(usage) - Number(/^total_inactive_file\s+(\d+)$/m.exec(stats)?.[1] || 0);
           } catch (_) { /* cgroups are not available on every Linux host. */ }
         }
-        // Also check the converter's resident memory when cgroups are hidden.
+        // RSS includes shared libraries and file-backed pages. Use it only
+        // when cgroup accounting isn't available.
         let rss = 0;
-        try {
+        if (!used) try {
           const children = await fsp.readFile(`/proc/${child.pid}/task/${child.pid}/children`, 'utf8');
           const pids = [child.pid, ...children.trim().split(/\s+/).filter(Boolean)];
           for (const pid of pids) {
