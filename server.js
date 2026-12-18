@@ -454,14 +454,22 @@ async function convertWordToPdf(inputPath, workDir) {
   return outputPath;
 }
 
+async function needsIntermediateDocx(inputPath) {
+  // Keep the two-process memory workaround for large books and embedded OLE
+  // objects. Round-tripping ordinary drawings through DOCX can lose groups.
+  if ((await fsp.stat(inputPath)).size >= 2 * 1024 * 1024) return true;
+  const bytes = await fsp.readFile(inputPath);
+  return bytes.includes(Buffer.from('ObjectPool\0', 'utf16le'));
+}
+
 async function convertWithLibreOffice(inputPath, workDir) {
   const { pathToFileURL } = require('url');
   const profilePath = path.join(workDir, 'profile');
-  const legacyDoc = path.extname(inputPath).toLowerCase() === '.doc';
+  const guardedDoc = HOSTED && process.platform === 'linux' && path.extname(inputPath).toLowerCase() === '.doc';
   const profile = pathToFileURL(profilePath).href;
   const options = { timeout: 150000, maxBuffer: 1024 * 1024, env: { ...process.env, MALLOC_ARENA_MAX: '2', SAL_USE_VCLPLUGIN: 'svp' } };
   let sourcePath = inputPath;
-  if (HOSTED && legacyDoc && process.platform === 'linux') {
+  if (guardedDoc && await needsIntermediateDocx(inputPath)) {
     // Give the old binary importer a separate process so its memory is released
     // before opening the resulting Office XML document and exporting pages.
     const intermediate = path.join(workDir, `${path.basename(inputPath, '.doc')}.docx`);
@@ -471,7 +479,7 @@ async function convertWithLibreOffice(inputPath, workDir) {
     sourcePath = intermediate;
   }
   const args = [`-env:UserInstallation=${profile}`, '--headless', '--convert-to', 'pdf:writer_pdf_Export', '--outdir', workDir, sourcePath];
-  if (HOSTED && legacyDoc && process.platform === 'linux') await runMemoryGuardedOffice(args, options);
+  if (guardedDoc) await runMemoryGuardedOffice(args, options);
   else await execFileAsync('soffice', args, options);
   const output = path.join(workDir, `${path.basename(inputPath, path.extname(inputPath))}.pdf`);
   const stat = await fsp.stat(output);

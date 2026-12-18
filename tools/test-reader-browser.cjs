@@ -67,7 +67,27 @@ async function importPdfAndWait(page, filePath) {
   await page.locator('#reader').waitFor({ state: 'visible' });
   await page.locator('#book[data-current-page]').waitFor({ state: 'attached', timeout: 210_000 });
   await page.waitForFunction(() => Boolean(document.querySelector('.book-content canvas')), null, { timeout: 210_000 });
-  await page.waitForTimeout(300);
+  await page.locator('#toc[aria-busy="false"] .toc-item').first().waitFor({ state: 'attached', timeout: 210_000 });
+}
+
+// The lecture has two grouped pictures. Check the actual diagram interiors,
+// excluding captions and surrounding paragraphs, even if the PDF has 9 pages.
+async function assertLectureDiagrams(page) {
+  for (const [num, top, bottom] of [[3, 0.21, 0.44], [4, 0.16, 0.29]]) {
+    await page.waitForFunction(({ num, top, bottom }) => {
+      const canvas = document.querySelector(`.book-page[data-num="${num}"] canvas`);
+      if (!canvas) return false;
+      const pixels = canvas.getContext('2d').getImageData(canvas.width * 0.17, canvas.height * top,
+        canvas.width * 0.48, canvas.height * (bottom - top)).data;
+      let ink = 0;
+      for (let i = 0; i < pixels.length; i += 4) {
+        if (pixels[i + 3] > 128 && pixels[i] < 170) ink++;
+      }
+      return ink > pixels.length / 4 * 0.006;
+    }, { num, top, bottom }, { timeout: 10_000, polling: 200 }).catch(error => {
+      throw new Error(`Не видна схема лекции на странице ${num}: ${error.message}`);
+    });
+  }
 }
 
 async function importLegacyWordAndWait(page, filePath) {
@@ -212,11 +232,21 @@ async function main() {
       const hostedTopics = await page.locator('.toc-item').evaluateAll(items => items.map(item => ({ title: item.textContent.trim(), page: Number(item.dataset.page) })));
       assertPrintedContentsTopics({ topics: hostedTopics.map(item => item.title) }, 'Книга после LibreOffice');
       assert.equal(hostedTopics.length, 47, 'Пункты содержания книги пропали или объединились.');
-      for (const [prefix, expectedPage] of [['1.2 ', 8], ['4.2 ', 61], ['5.3 ', 77], ['6.3 ', 94], ['6.4 ', 97], ['ГЛОССАРИЙ', 102]]) {
-        const topic = hostedTopics.find(item => item.title.startsWith(prefix));
-        assert.ok(topic, `Не найден пункт ${prefix}.`);
-        assert.equal(topic.page, expectedPage, `Пункт ${prefix} ведёт не к своему заголовку после изменения вёрстки.`);
-      }
+      // DOC and DOCX paginate differently, especially with Math installed.
+      // Check the heading at the actual destination in each exported PDF.
+      const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+      const task = pdfjs.getDocument({ data: new Uint8Array(fs.readFileSync(libreOfficeBook)) });
+      try {
+        const pdf = await task.promise;
+        for (const prefix of ['1.2 ', '4.2 ', '5.3 ', '6.3 ', '6.4 ', 'ГЛОССАРИЙ']) {
+          const topic = hostedTopics.find(item => item.title.startsWith(prefix));
+          assert.ok(topic && topic.page > 6, `Не найден переход к разделу ${prefix}.`);
+          const { items } = await (await pdf.getPage(topic.page)).getTextContent();
+          const lines = items.map(item => item.str + (item.hasEOL ? '\n' : '')).join('').split('\n');
+          const heading = new RegExp('^' + prefix.trim().replace('.', '\\.') + '(?:[.\\s]|$)');
+          assert.ok(lines.some(line => heading.test(line.trim())), `На странице ${topic.page} нет заголовка ${prefix}.`);
+        }
+      } finally { await task.destroy(); }
       assert.ok(hostedTopics.some(item => item.title.includes('өндіру, бөлу және тұтыну')), 'Буквы внутри казахских слов восстановлены неправильно.');
       assert.ok(hostedTopics.find(item => item.title.startsWith('6.3 ')).title.includes('қыздыру'), 'Потерян текст пункта 6.3 из таблицы содержания.');
     }
@@ -232,6 +262,11 @@ async function main() {
       current: Number(document.querySelector('#book')?.dataset.currentPage || 0)
     }));
     assert.ok(legacyDocState.leaves > 0 && legacyDocState.current === 1, 'Старый DOC не открылся как новая книга.');
+    if (await page.locator('.pdf-page').count()) await assertLectureDiagrams(page);
+    if (process.env.TEXTBOOK_LECTURE_PDF) {
+      await importPdfAndWait(page, process.env.TEXTBOOK_LECTURE_PDF);
+      await assertLectureDiagrams(page);
+    }
 
     await page.setViewportSize({ width: 390, height: 844 });
     await page.waitForTimeout(1_100);

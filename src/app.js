@@ -201,6 +201,7 @@ async function importFile(selectedFile) {
     renderToc();
     renderImportNotice();
     createBook();
+    if (activePdf) void populatePdfToc(activePdf, imported.renderMode === 'original-layout');
     const previousImportId = currentImportId;
     currentImportId = imported.id;
     if (previousImportId && previousImportId !== currentImportId) void releaseImport(previousImportId);
@@ -585,8 +586,19 @@ async function loadPdf(file) {
   try {
     if (pdf.numPages > 1200) throw new Error('PDF содержит больше 1200 страниц. Разделите материал на части.');
     const nextPages = Array.from({ length: pdf.numPages }, (_, index) => ({ type: 'pdf', pdf, pageNumber: index + 1 }));
-    const nextToc = [];
-    const originalWordLayout = file.renderMode === 'original-layout';
+    return { pages: nextPages, toc: [], sourceBlocks: [], documentLayout: getPageLayout(), documentTocHints: [], importNotices: [], pdf };
+  } catch (error) {
+    await disposePdf(pdf);
+    throw error;
+  }
+}
+
+// The first spread can be read while PDF.js matches printed headings to pages.
+// A slow or malformed outline must not block or replace a newer book.
+async function populatePdfToc(pdf, originalWordLayout) {
+  const nextToc = [];
+  let message = '';
+  try {
     if (originalWordLayout) {
       // Word exports every paragraph marked as a heading into the PDF outline. Title pages,
       // UDC numbers and ISBNs therefore become false "chapters". A printed contents page is
@@ -607,16 +619,21 @@ async function loadPdf(file) {
       }
       if (!nextToc.length) nextToc.push(...await detectPrintedContents(pdf));
     }
-    const nextImportNotices = [];
-    if (!nextToc.length) {
-      nextToc.push({ title: 'Начало документа', level: 1, page: 0 });
-      nextImportNotices.push(originalWordLayout ? 'Не найдено напечатанное содержание: автоматические темы не добавлены, чтобы не показывать случайный текст.' : 'В PDF нет встроенного оглавления.');
-    }
-    return { pages: nextPages, toc: nextToc, sourceBlocks: [], documentLayout: getPageLayout(), documentTocHints: [], importNotices: nextImportNotices, pdf };
+    if (!nextToc.length) message = originalWordLayout ?
+      'Не найдено напечатанное содержание: автоматические темы не добавлены, чтобы не показывать случайный текст.' :
+      'В PDF нет встроенного оглавления.';
   } catch (error) {
-    await disposePdf(pdf);
-    throw error;
+    if (pdf !== activePdf) return;
+    console.warn('Не удалось прочитать содержание:', error);
+    message = 'Не удалось полностью прочитать содержание. Книгу можно листать.';
   }
+  if (pdf !== activePdf) return;
+  if (!nextToc.length) nextToc.push({ title: 'Начало документа', level: 1, page: 0 });
+  toc.push(...nextToc);
+  if (message) importNotices.push(message);
+  renderToc();
+  updateReaderState(pageFlip?.getCurrentPageIndex?.() || 0);
+  renderImportNotice();
 }
 
 function pdfTextLineDetails(items) {
@@ -807,7 +824,7 @@ async function mapPrintedContentsToPages(pdf, entries, contentsEndPage = 0) {
     const number = /^(\d+)\s*\.\s*(\d+)(?:\s*\.\s*(\d+))?/.exec(entry.title);
     const words = [...new Set(normalized(entry.title.replace(/^\d+(?:\s*\.\s*\d+)*\.?/, '')).split(' ').filter(word => word.length >= 4))];
     const chapter = /^(\d+)\s*[-–.]?\s*(тарау|глава|бөлім|chapter)(?:\s|$)/i.exec(entry.title);
-    return { number, words, chapter, title: normalized(entry.title), best: null };
+    return { number: number?.slice(1).join('.'), words, chapter, title: normalized(entry.title), best: null };
   });
   for (let pageNumber = 1; pageNumber <= Math.min(pdf.numPages, 600); pageNumber++) {
     const details = pdfTextLineDetails((await (await pdf.getPage(pageNumber)).getTextContent()).items);
@@ -817,15 +834,19 @@ async function mapPrintedContentsToPages(pdf, entries, contentsEndPage = 0) {
     details.forEach((line, index) => {
       const lineNumber = /^(\d+)\s*\.\s*(\d+)(?:\s*\.\s*(\d+))?(?:\s|\.|$)/.exec(line.text);
       const lineText = normalized(line.text);
-      const lineWords = new Set(normalized(details.slice(index, index + 3).map(item => item.text).join(' ')).split(' '));
+      const numberKey = lineNumber?.slice(1).join('.');
+      let lineWords;
       candidates.forEach((candidate, entryIndex) => {
+        if (candidate.number) {
+          if (candidate.number !== numberKey) return;
+        } else if (candidate.chapter) {
+          if (!lineText.startsWith(`${candidate.chapter[1]} ${candidate.chapter[2].toLocaleLowerCase()}`)) return;
+        } else if (lineText !== candidate.title) return;
+        if (!lineWords) lineWords = new Set(normalized(details.slice(index, index + 3).map(item => item.text).join(' ')).split(' '));
         const matched = candidate.words.filter(word => lineWords.has(word)).length;
         const score = candidate.words.length ? matched / candidate.words.length : 0;
-        if (candidate.number) {
-          if (!lineNumber || candidate.number.slice(1).join('.') !== lineNumber.slice(1).join('.') || matched < 2 || score < 0.55) return;
-        } else if (candidate.chapter) {
-          if (!lineText.startsWith(`${candidate.chapter[1]} ${candidate.chapter[2].toLocaleLowerCase()}`) || matched < 2 || score < 0.7) return;
-        } else if (lineText !== candidate.title) return;
+        if (candidate.number && (matched < 2 || score < 0.55)) return;
+        if (!candidate.number && candidate.chapter && (matched < 2 || score < 0.7)) return;
         const distance = Math.abs(pageNumber - entries[entryIndex].printedPage);
         if (!candidate.best || score > candidate.best.score || (score === candidate.best.score && distance < candidate.best.distance)) {
           candidate.best = { page: pageNumber - 1, score, distance };
@@ -872,6 +893,12 @@ function pdfTextLines(items) {
 
 function renderToc() {
   const nav = $('#toc'); nav.innerHTML = '';
+  const busy = Boolean(activePdf && !toc.length);
+  nav.setAttribute('aria-busy', String(busy));
+  if (busy) {
+    nav.textContent = 'Ищем содержание…';
+    return;
+  }
   toc.forEach((item, index) => {
     const button = document.createElement('button');
     button.className = `toc-item l${Math.min(item.level, 6)}`; button.textContent = item.title; button.dataset.page = String(item.page + 1);
