@@ -752,6 +752,13 @@ async function parseEpub(filePath) {
 }
 
 async function serveStatic(request, response, pathname) {
+  const compat = /^\/reader-compat\/(pdf(?:\.worker)?\.mjs)$/.exec(pathname);
+  if (compat) {
+    const library = WIN7_RUNTIME ? 'pdfjs-dist' : 'pdfjs-compat';
+    try { await streamFile(request, response, path.join(NODE_MODULES_ROOT, library, 'legacy', 'build', compat[1])); }
+    catch (_) { sendError(response, 404, 'Совместимый модуль чтения не найден.'); }
+    return;
+  }
   const relative = pathname === '/' ? 'src/index.html' : pathname.replace(/^\//, '');
   const allowed = relative.startsWith('src/') || relative.startsWith('node_modules/pdfjs-dist/') || relative.startsWith('node_modules/page-flip/');
   if (!allowed) return sendError(response, 404, 'Страница не найдена.');

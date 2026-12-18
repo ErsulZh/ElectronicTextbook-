@@ -1,4 +1,3 @@
-import * as pdfjsLib from '/node_modules/pdfjs-dist/build/pdf.mjs';
 import { PageFlip } from '/node_modules/page-flip/dist/js/page-flip.module.js';
 
 // Keep PDF.js compatible with browsers that do not yet expose this Map helper.
@@ -12,7 +11,22 @@ if (!Map.prototype.getOrInsertComputed) {
   });
 }
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = '/node_modules/pdfjs-dist/build/pdf.worker.mjs';
+// Keep the file picker and text reader usable even if PDF.js cannot start.
+let pdfLibrary;
+async function loadPdfLibrary() {
+  if (pdfLibrary) return pdfLibrary;
+  const modern = typeof Iterator !== 'undefined' && Promise.withResolvers && Uint8Array.fromBase64;
+  const paths = modern ? ['/node_modules/pdfjs-dist/build/', '/reader-compat/'] : ['/reader-compat/'];
+  for (const base of paths) {
+    try {
+      const lib = await import(base + 'pdf.mjs');
+      lib.GlobalWorkerOptions.workerSrc = base + 'pdf.worker.mjs';
+      pdfLibrary = lib;
+      return lib;
+    } catch (error) { console.warn('Модуль PDF недоступен', error); }
+  }
+  throw new Error('Не удалось загрузить модуль чтения PDF. Обновите страницу и проверьте соединение.');
+}
 const $ = selector => document.querySelector(selector);
 const cleanText = value => value.replace(/\s+/g, ' ').trim();
 let supportedExtensions = new Set(['.pdf', '.docx', '.docm', '.dotx', '.dotm', '.doc', '.dot', '.docb', '.odt', '.rtf', '.txt', '.md', '.html', '.htm', '.epub']);
@@ -63,18 +77,11 @@ function formatStatusLabel(status) {
   return ({ supported: 'Поддерживается', limited: 'Ограниченно', 'requires-word': 'Нужен Word' })[status] || 'Неизвестно';
 }
 
-$('#openFile').onclick = chooseFile;
-$('#newFile').onclick = chooseFile;
 $('#tocToggle').onclick = () => setTocPanelVisibility($('#tocPanel').hidden, { moveFocus: true });
 $('#closeToc').onclick = () => setTocPanelVisibility(false, { moveFocus: true });
 $('#tocSearch').oninput = filterToc;
 const narrowViewport = window.matchMedia('(max-width: 799px)');
 narrowViewport.addEventListener('change', event => { setTocPanelVisibility(!event.matches); });
-$('#fileInput').onchange = event => {
-  const [file] = event.target.files;
-  event.target.value = '';
-  if (file) importFile(file);
-};
 
 const uploadCard = document.querySelector('.upload-card');
 if (uploadCard) {
@@ -90,11 +97,6 @@ if (uploadCard) {
     const [file] = event.dataTransfer?.files || [];
     if (file) importFile(file);
   });
-}
-
-async function chooseFile() {
-  if (importing) return;
-  $('#fileInput').click();
 }
 
 async function getSessionToken() {
@@ -221,8 +223,7 @@ async function importFile(selectedFile) {
     ? 'Первое открытие большой книги с формулами может занять несколько минут.'
     : 'Анализируем документ и создаём удобные страницы.';
   $('#loading').hidden = false;
-  $('#openFile').disabled = true;
-  $('#newFile').disabled = true;
+  $('#fileInput').disabled = true;
   const previousState = captureBookState();
   let importedId = null;
   let prepared = null;
@@ -266,8 +267,7 @@ async function importFile(selectedFile) {
   } finally {
     importing = false;
     $('#loading').hidden = true;
-    $('#openFile').disabled = false;
-    $('#newFile').disabled = false;
+    $('#fileInput').disabled = false;
   }
 }
 
@@ -634,6 +634,7 @@ function getTopic(node, hintsByTitle = new Map(), allowInferred = true) {
 }
 
 async function loadPdf(file) {
+  const pdfjsLib = await loadPdfLibrary();
   const source = file.pdfBlob ? { data: new Uint8Array(await file.pdfBlob.arrayBuffer()) } : { url: file.pdfUrl };
   const pdf = await pdfjsLib.getDocument({ ...source, isEvalSupported: false, enableXfa: false }).promise;
   try {
@@ -1101,3 +1102,5 @@ window.addEventListener('pagehide', event => {
   void releaseImport(currentImportId);
   void disposePdf(activePdf);
 });
+
+window.textbookPickerReady(importFile);

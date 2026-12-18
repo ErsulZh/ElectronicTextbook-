@@ -37,7 +37,7 @@
         </div>
         <h2>Откройте учебный файл</h2>
         <p>PDF до 25 МБ открывается прямо в браузере. Другие файлы временно передаются на сервер для обработки.</p>
-        <button id="openFile" class="primary-btn" type="button">Выбрать файл <span aria-hidden="true">→</span></button>
+        <label id="openFile" class="primary-btn file-trigger" for="fileInput" tabindex="0" role="button">Выбрать файл <span aria-hidden="true">→</span></label>
         <p id="supportedFormats" class="upload-hint">PDF · DOCX · DOC · ODT · RTF · EPUB · TXT · Markdown · HTML</p>
       </div>
     </section>
@@ -51,7 +51,7 @@
         <label class="search-label" for="tocSearch">Поиск по содержанию</label>
         <input id="tocSearch" type="search" placeholder="Найти тему">
         <nav id="toc" aria-label="Темы учебника"></nav>
-        <button id="newFile" class="toc-new-file" type="button">Открыть другой файл</button>
+        <label id="newFile" class="toc-new-file file-trigger" for="fileInput" tabindex="0" role="button">Открыть другой файл</label>
       </aside>
 
       <div class="reading-area">
@@ -64,8 +64,10 @@
     </section>
   </main>
 
-  <input id="fileInput" class="file-input" type="file" aria-label="Выбор учебного файла" accept=".pdf,.docx,.docm,.dotx,.dotm,.doc,.dot,.docb,.odt,.rtf,.txt,.md,.html,.htm,.epub">
+  <input id="fileInput" class="file-input" tabindex="-1" type="file" aria-label="Выбор учебного файла" accept=".pdf,.docx,.docm,.dotx,.dotm,.doc,.dot,.docb,.odt,.rtf,.txt,.md,.html,.htm,.epub">
   <div id="loading" hidden role="status" aria-live="polite"><div class="loader"></div><strong>Готовим вашу книгу…</strong><p>Анализируем документ и создаём удобные страницы.</p></div>
+  <p id="browserWarning" class="browser-warning" hidden>Для чтения нужен современный браузер с поддержкой JavaScript. В Windows 7 используйте совместимый Chromium или Firefox.</p>
+  <script src="src/file-picker.js"></script>
   <script type="module" src="src/app.js"></script>
 </body>
 </html>

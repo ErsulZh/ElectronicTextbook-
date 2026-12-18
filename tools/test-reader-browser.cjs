@@ -181,7 +181,18 @@ async function main() {
     const page = await browser.newPage({ viewport: { width: 1440, height: 980 } });
     page.setDefaultTimeout(120_000);
     await page.goto(server.url, { waitUntil: 'networkidle' });
+    const [chooser] = await Promise.all([
+      page.waitForEvent('filechooser', { timeout: 5000 }),
+      page.locator('#openFile').click()
+    ]);
+    assert.equal(chooser.isMultiple(), false);
+    await chooser.setFiles([]);
     await importAndWait(page, contentsFixture, 'Введение');
+    const [replacement] = await Promise.all([
+      page.waitForEvent('filechooser', { timeout: 5000 }),
+      page.locator('#newFile').press('Enter')
+    ]);
+    await replacement.setFiles([]);
     const contentsReport = await readerReport(page);
     assert.deepEqual(contentsReport.topics, ['Введение', 'Реальная тема'], 'Напечатанное содержание ошибочно попало в TOC.');
     await assertTocNavigation(page, [0, 1]);
