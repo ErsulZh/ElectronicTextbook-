@@ -77,15 +77,19 @@ async function assertLectureDiagrams(page) {
     await page.waitForFunction(({ num, top, bottom }) => {
       const canvas = document.querySelector(`.book-page[data-num="${num}"] canvas`);
       if (!canvas) return false;
-      const pixels = canvas.getContext('2d').getImageData(canvas.width * 0.17, canvas.height * top,
-        canvas.width * 0.48, canvas.height * (bottom - top)).data;
-      let ink = 0;
-      for (let i = 0; i < pixels.length; i += 4) {
-        if (pixels[i + 3] > 128 && pixels[i] < 170) ink++;
-      }
-      return ink > pixels.length / 4 * 0.006;
+      const ink = (x, width) => {
+        const pixels = canvas.getContext('2d').getImageData(canvas.width * x, canvas.height * top,
+          canvas.width * width, canvas.height * (bottom - top)).data;
+        let dark = 0;
+        for (let i = 0; i < pixels.length; i += 4) {
+          if (pixels[i + 3] > 128 && pixels[i] < 170) dark++;
+        }
+        return dark * 4 / pixels.length;
+      };
+      // The old export painted the figures at x=3 pt instead of x=86.5 pt.
+      return ink(0.04, 0.075) < 0.001 && ink(0.17, 0.48) > 0.006 && ink(0.6, 0.075) > 0.005;
     }, { num, top, bottom }, { timeout: 10_000, polling: 200 }).catch(error => {
-      throw new Error(`Не видна схема лекции на странице ${num}: ${error.message}`);
+      throw new Error(`Схема лекции исчезла или сместилась на странице ${num}: ${error.message}`);
     });
   }
 }
