@@ -454,12 +454,20 @@ async function convertWordToPdf(inputPath, workDir) {
   return outputPath;
 }
 
-async function needsIntermediateDocx(inputPath) {
-  // Keep the two-process memory workaround for large books and embedded OLE
-  // objects. Round-tripping ordinary drawings through DOCX can lose groups.
-  if ((await fsp.stat(inputPath)).size >= 2 * 1024 * 1024) return true;
-  const bytes = await fsp.readFile(inputPath);
-  return bytes.includes(Buffer.from('ObjectPool\0', 'utf16le'));
+async function prepareHostedDoc(inputPath, workDir) {
+  const copy = path.join(workDir, 'layout.doc');
+  try {
+    const { stdout } = await execFileAsync('python3', ['-I', path.join(ROOT, 'doc_layout.py'), inputPath, copy],
+      { timeout: 10000, maxBuffer: 65536 });
+    const result = /^(\d+) (\d+) (True|False)$/.exec(stdout.trim());
+    if (!result) throw new Error('Invalid layout report');
+    const [, drawings, previews, objects] = result;
+    console.log(`DOC: исправлено привязок ${drawings}, векторных формул ${previews}`);
+    return { source: +drawings || +previews ? copy : inputPath, staged: objects === 'True' && !+previews };
+  } catch (_) {
+    console.warn('Подготовка DOC недоступна, используется стандартный импорт.');
+    return { source: inputPath, staged: true };
+  }
 }
 
 async function convertWithLibreOffice(inputPath, workDir) {
@@ -468,20 +476,34 @@ async function convertWithLibreOffice(inputPath, workDir) {
   const guardedDoc = HOSTED && process.platform === 'linux' && path.extname(inputPath).toLowerCase() === '.doc';
   const profile = pathToFileURL(profilePath).href;
   const options = { timeout: 150000, maxBuffer: 1024 * 1024, env: { ...process.env, MALLOC_ARENA_MAX: '2', SAL_USE_VCLPLUGIN: 'svp' } };
-  let sourcePath = inputPath;
-  if (guardedDoc && await needsIntermediateDocx(inputPath)) {
+  if (guardedDoc) {
+    const { source, staged } = await prepareHostedDoc(inputPath, workDir);
+    if (!staged) {
+      try {
+        return await exportOfficePdf(source, workDir, profile, options, true);
+      } catch (error) {
+        console.warn('Повторный импорт DOC через DOCX:', error.message);
+      }
+    }
     // Give the old binary importer a separate process so its memory is released
     // before opening the resulting Office XML document and exporting pages.
-    const intermediate = path.join(workDir, `${path.basename(inputPath, '.doc')}.docx`);
-    const args = [`-env:UserInstallation=${profile}`, '--headless', '--convert-to', 'docx:MS Word 2007 XML', '--outdir', workDir, inputPath];
+    const fallbackDir = path.join(workDir, 'fallback');
+    await fsp.mkdir(fallbackDir);
+    const fallbackProfile = pathToFileURL(path.join(fallbackDir, 'profile')).href;
+    const intermediate = path.join(fallbackDir, 'source.docx');
+    const args = [`-env:UserInstallation=${fallbackProfile}`, '--headless', '--convert-to', 'docx:MS Word 2007 XML', '--outdir', fallbackDir, inputPath];
     await runMemoryGuardedOffice(args, options);
     if (!(await fsp.stat(intermediate)).size) throw new Error('Промежуточный документ не создан.');
-    sourcePath = intermediate;
+    return exportOfficePdf(intermediate, fallbackDir, fallbackProfile, options, true);
   }
+  return exportOfficePdf(inputPath, workDir, profile, options, false);
+}
+
+async function exportOfficePdf(sourcePath, workDir, profile, options, guardedDoc) {
   const args = [`-env:UserInstallation=${profile}`, '--headless', '--convert-to', 'pdf:writer_pdf_Export', '--outdir', workDir, sourcePath];
   if (guardedDoc) await runMemoryGuardedOffice(args, options);
   else await execFileAsync('soffice', args, options);
-  const output = path.join(workDir, `${path.basename(inputPath, path.extname(inputPath))}.pdf`);
+  const output = path.join(workDir, `${path.parse(sourcePath).name}.pdf`);
   const stat = await fsp.stat(output);
   if (!stat.size) throw new Error('PDF не создан');
   return output;

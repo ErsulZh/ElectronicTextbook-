@@ -2,5 +2,6 @@
 !package.json
 !package-lock.json
 !server.js
+!doc_layout.py
 !src/
 !src/**

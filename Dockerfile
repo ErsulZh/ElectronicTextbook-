@@ -3,7 +3,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends libreoffice-wri
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
-COPY server.js ./
+RUN apt-get update && apt-get install -y --no-install-recommends python3-olefile && rm -rf /var/lib/apt/lists/*
+COPY server.js doc_layout.py ./
 COPY src ./src
 ENV NODE_ENV=production TEXTBOOK_HOSTED=1 NODE_OPTIONS=--max-old-space-size=96
 USER node
